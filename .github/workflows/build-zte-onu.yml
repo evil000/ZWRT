@@ -1,0 +1,549 @@
+---
+# 可复用构建核心（workflow_call）。所有机型相关的常量由调用方传入，
+# 逻辑只写这一份；上游改镜像格式/加校验点时只改这里。
+#
+# 调用方式见 build-g7615av5.yml / build-sg350h.yml / build-f7005mv3.yml：
+#   jobs.<id>.uses: ./.github/workflows/build-zte-onu.yml
+#   with: { device, config_file, board, kernel_format, kernel_limit_kb, ... }
+#
+# kernel_format 取值：
+#   bare-fit     裸 FIT 打头（KERNEL = kernel-bin | gzip | fit ...），如 F7005MV3 / G7615AV5
+#   vendor-slot  ZTE zxboot kernel1 槽头（0x99999999 + 0x1E0 处 FIT，rootfs_size=0），如 SG350H
+name: build-zte-onu
+
+on:
+  workflow_call:
+    inputs:
+      device:
+        description: "OpenWrt 设备 symbol（Devices 里的名字，如 zte_g7615av5）"
+        required: true
+        type: string
+      config_file:
+        description: "仓库里的机型配置，如 config/g7615av5.config"
+        required: true
+        type: string
+      board:
+        description: "sysupgrade tar 里 CONTROL 的 BOARD= 值（通常等于 device）"
+        required: true
+        type: string
+      kernel_format:
+        description: "bare-fit 或 vendor-slot"
+        required: true
+        type: string
+      kernel_limit_kb:
+        description: "设备 KERNEL_SIZE（KiB），如 16384 / 32256"
+        required: true
+        type: string
+      cache_key:
+        description: "dl/ccache 缓存前缀，如 g7615av5"
+        required: true
+        type: string
+      artifact_name:
+        description: "产物 artifact 名，如 immortalwrt-zte-g7615av5"
+        required: true
+        type: string
+      packages:
+        description: "额外插件，逗号分隔；前缀 - 表示取消"
+        required: false
+        default: ""
+        type: string
+      extra_feeds:
+        description: "额外 feed，分号分隔"
+        required: false
+        default: ""
+        type: string
+      make_jobs:
+        description: "并行编译数，留空自动"
+        required: false
+        default: ""
+        type: string
+      extra_config:
+        description: "追加到 .config 的配置行，分号分隔"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ inputs.device }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    env:
+      DEVICE: ${{ inputs.device }}
+      CONFIG_FILE: ${{ inputs.config_file }}
+      BOARD_EXPECT: ${{ inputs.board }}
+      KERNEL_FORMAT: ${{ inputs.kernel_format }}
+      KERNEL_LIMIT_KB: ${{ inputs.kernel_limit_kb }}
+      EXTRA_PACKAGES: ${{ inputs.packages }}
+      EXTRA_FEEDS: ${{ inputs.extra_feeds }}
+      EXTRA_CONFIG: ${{ inputs.extra_config }}
+      MAKE_JOBS: ${{ inputs.make_jobs }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space
+        # 固定到 v1.3.1 的 commit，避免 @main 漂移
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Environment
+        run: |
+          date -u
+          df -h /
+          nproc
+          free -h
+          uname -a
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          PKGS=(
+            build-essential bison flex gettext texinfo libncurses-dev
+            unzip rsync bc scons python3 python3-pip python3-setuptools
+            python3-ply python3-pyelftools python3-docutils python3-dev
+            git subversion libssl-dev libelf-dev libltdl-dev libtool
+            autoconf automake pkg-config gawk gperf wget cpio patch
+            device-tree-compiler ccache ecj fastjar libglib2.0-dev
+            libgmp3-dev libmpc-dev libmpfr-dev zlib1g-dev libyaml-dev
+            swig xmlto help2man intltool squashfs-tools zstd lz4 xz-utils
+            file vim-common upx-ucl lrzsz genisoimage qemu-utils re2c
+            haveged antlr3 asciidoc ack dwarves clang lld llvm ninja-build cmake
+            zip time
+          )
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}" || {
+            echo "批量安装失败，逐个重试"
+            for p in "${PKGS[@]}"; do
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$p" || echo "missing: $p"
+            done
+          }
+
+      # 1 分钟内快速失败：机型被上游改名/搬走、配置缺失、KERNEL_SIZE 变了，
+      # 都在这步报出来，不用等 3 小时编译失败。
+      - name: Preflight (device, config, KERNEL_SIZE)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "device=${DEVICE} config=${CONFIG_FILE} board=${BOARD_EXPECT}"
+          echo "kernel_format=${KERNEL_FORMAT} kernel_limit_kb=${KERNEL_LIMIT_KB}"
+
+          case "${KERNEL_FORMAT}" in
+            bare-fit|vendor-slot) ;;
+            *) echo "ERROR: kernel_format 只能是 bare-fit 或 vendor-slot，收到 ${KERNEL_FORMAT}"; exit 1 ;;
+          esac
+
+          case "${KERNEL_LIMIT_KB}" in
+            ''|*[!0-9]*) echo "ERROR: kernel_limit_kb 必须是数字"; exit 1 ;;
+          esac
+
+          if [ ! -f "${CONFIG_FILE}" ]; then
+            echo "ERROR: 配置文件不存在: ${CONFIG_FILE}"
+            echo "提示：三份机型配置都放在 config/ 下（与 OpenWrt 自带的 config/Config-*.in 同目录，文件名不冲突）"
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import glob
+          import os
+          import re
+          import sys
+
+          device = os.environ["DEVICE"]
+          limit_kb = int(os.environ["KERNEL_LIMIT_KB"])
+
+          blocks, parents = {}, {}
+          files = sorted(glob.glob("target/linux/zte/image/**/*.mk", recursive=True))
+          for path in files:
+              try:
+                  text = open(path, errors="replace").read()
+              except OSError:
+                  continue
+              cur = None
+              for line in text.splitlines():
+                  m = re.match(r"define Device/(\S+)\s*$", line)
+                  if m:
+                      cur = m.group(1)
+                      blocks.setdefault(cur, {"file": path, "size": None})
+                      parents.setdefault(cur, [])
+                      continue
+                  if line.strip() == "endef":
+                      cur = None
+                      continue
+                  if cur is None:
+                      continue
+                  m = re.match(r"\s*\$\(Device/([^)]+)\)", line)
+                  if m:
+                      parents[cur].append(m.group(1))
+                  m = re.match(r"\s*KERNEL_SIZE\s*:?=\s*(\d+)\s*k", line, re.I)
+                  if m:
+                      blocks[cur]["size"] = int(m.group(1))
+
+          if device not in blocks:
+              print(f"ERROR: upstream 里找不到 define Device/{device}")
+              print("提示：上游可能改了机型名或把它移到了别的 .mk；当前可用设备：")
+              print("  " + ", ".join(sorted(blocks)))
+              sys.exit(1)
+
+          def resolve(name, seen=()):
+              if name in seen:
+                  return None
+              values = {}
+              for p in parents.get(name, []):
+                  got = resolve(p, seen + (name,))
+                  if got:
+                      values.update(got)
+              own = blocks.get(name) or {}
+              if own.get("size"):
+                  values["KERNEL_SIZE"] = own["size"]
+              return values
+
+          values = resolve(device) or {}
+          actual = values.get("KERNEL_SIZE")
+
+          print(f"device block: {blocks[device]['file']}")
+          print(f"resolved KERNEL_SIZE: {actual}k" if actual else "resolved KERNEL_SIZE: 未定义")
+
+          if actual is None:
+              print("WARNING: 该设备（及其父模板）没有 KERNEL_SIZE，无法自动对账上限，继续")
+          elif actual != limit_kb:
+              print(f"ERROR: KERNEL_SIZE 改变了：上游 {actual}k，workflow 传入 {limit_kb}k")
+              print("请核对 target/linux/zte/image 里的设备定义，更新薄壳的 kernel_limit_kb 后重跑")
+              sys.exit(1)
+          PY
+
+      - name: Select parallelism
+        run: |
+          if [ -n "${MAKE_JOBS}" ]; then
+            case "${MAKE_JOBS}" in
+              *[!0-9]*) echo "ERROR: make_jobs 必须是数字"; exit 1 ;;
+            esac
+            JOBS="${MAKE_JOBS}"
+          else
+            JOBS="$(nproc)"
+          fi
+          [ "${JOBS}" -ge 1 ] 2>/dev/null || {
+            echo "ERROR: make_jobs 必须 >= 1"
+            exit 1
+          }
+          echo "JOBS=${JOBS}" | tee -a "$GITHUB_ENV"
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: dl-${{ inputs.cache_key }}-${{ hashFiles('feeds.conf.default') }}
+          restore-keys: |
+            dl-${{ inputs.cache_key }}-
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          # ZWRT 的 CONFIG_CCACHE 默认把缓存放在 $(TOPDIR)/.ccache
+          path: .ccache
+          key: ccache-${{ inputs.cache_key }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ inputs.cache_key }}-
+
+      - name: Prepare feeds
+        run: |
+          set -euo pipefail
+          cp -f feeds.conf.default feeds.conf
+          if [ -n "${EXTRA_FEEDS}" ]; then
+            printf '%s\n' "${EXTRA_FEEDS}" \
+              | tr ';' '\n' \
+              | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+              | sed '/^$/d' \
+              >> feeds.conf
+          fi
+          echo "== feeds.conf =="
+          cat feeds.conf
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          # ZWRT 在 package/utils/luci-app-lxc 自带一份改过的 luci-app-lxc，
+          # luci feed 里还有一份同名包。两份同时存在时 Kconfig 看到重复定义，
+          # CONFIG_PACKAGE_luci-app-lxc 会被静默丢掉（早期固件就是这样缺的）。
+          ./scripts/feeds uninstall luci-app-lxc || true
+          if [ -e package/feeds/luci/luci-app-lxc ] || [ -L package/feeds/luci/luci-app-lxc ]; then
+            echo "ERROR: luci-app-lxc 的 feed 副本仍在，Kconfig 会丢弃该包"
+            exit 1
+          fi
+
+      - name: Generate .config
+        run: |
+          set -euo pipefail
+          cp "${CONFIG_FILE}" .config
+          echo "using ${CONFIG_FILE}"
+
+          if [ -n "${EXTRA_CONFIG}" ]; then
+            printf '%s\n' "${EXTRA_CONFIG}" | tr ';' '\n' >> .config
+            echo "== extra_config =="
+            printf '%s\n' "${EXTRA_CONFIG}"
+          fi
+
+          PKG_LIST="$(printf '%s\n' "${EXTRA_PACKAGES}" \
+            | tr ',' '\n' \
+            | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+            | sed '/^$/d' \
+            | awk '{ k=$0; sub(/^-/, "", k); a[k]=$0 } END { for (k in a) print a[k] }')"
+
+          printf '%s\n' "${PKG_LIST}" | sed '/^$/d' > requested-packages.txt
+
+          if [ -n "${PKG_LIST}" ]; then
+            printf '%s\n' "${PKG_LIST}" \
+              | while IFS= read -r p; do
+                  case "$p" in
+                    -*) echo "CONFIG_PACKAGE_${p#-}=n" ;;
+                    *)  echo "CONFIG_PACKAGE_${p}=y" ;;
+                  esac
+                done >> .config
+            echo "== requested packages =="
+            printf '%s\n' "${PKG_LIST}"
+          else
+            echo "== requested packages == (空，只构建平台基线)"
+          fi
+
+          make defconfig
+
+          grep -q "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config || {
+            echo "ERROR: ${DEVICE} profile 未生效，检查 device 参数或仓库是否已同步到包含该机型的 master"
+            exit 1
+          }
+
+          echo "== target =="
+          grep -E 'CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)' .config || true
+          grep -E "DEVICE_${DEVICE}(=| is not set)" .config || true
+
+          echo "== 机型默认包（CONFIG_DEFAULT_*）=="
+          grep -E '^CONFIG_DEFAULT_[A-Za-z0-9_.+-]+=y$' .config \
+            | sed 's/^CONFIG_DEFAULT_//; s/=y$//' | sort | tr '\n' ' ' || true
+          echo
+
+          # 构建前软校验：请求的包在 .config 里必须被选中；被 Config.in 强制 select
+          # 的项取消不掉，只告警。产物层面是否真的装进去，构建后用 manifest 再校验。
+          if [ -s requested-packages.txt ]; then
+            while IFS= read -r p; do
+              case "$p" in
+                -*)
+                  q="${p#-}"
+                  if grep -q "^CONFIG_PACKAGE_${q}=y$" .config; then
+                    echo "WARNING: 无法取消（被 Config.in 的 select PACKAGE_... 或依赖强制）: ${q}"
+                  fi
+                  ;;
+                *)
+                  grep -q "^CONFIG_PACKAGE_${p}=y$" .config || {
+                    echo "ERROR: 请求的包未被选中（名字错误、feed 缺失或被 defconfig 丢弃）: ${p}"
+                    exit 1
+                  }
+                  ;;
+              esac
+            done < requested-packages.txt
+          fi
+
+      - name: Download source packages
+        run: |
+          make download -j"${JOBS}" || make download -j1
+
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          date -u
+          make -j"${JOBS}" 2>&1 | tee build.log
+
+      - name: Verify firmware artifact
+        run: |
+          python3 - <<'PY'
+          import glob
+          import os
+          import struct
+          import sys
+          import tarfile
+
+          board = os.environ["BOARD_EXPECT"]
+          fmt = os.environ["KERNEL_FORMAT"]
+          limit = int(os.environ["KERNEL_LIMIT_KB"]) * 1024
+
+          FIT_MAGIC = b"\xd0\x0d\xfe\xed"
+          VENDOR_MAGIC = bytes.fromhex("999999994444444455555555aaaaaaaa")
+          FIT_OFFSET = 0x1E0
+
+          imgs = sorted(glob.glob("bin/targets/zte/zx279133/*squashfs-sysupgrade.bin"))
+          if not imgs:
+              sys.exit("ERROR: 没有生成 *squashfs-sysupgrade.bin")
+          if len(imgs) > 1:
+              print("注意: 匹配到多个 sysupgrade.bin，取第一个:", imgs[0])
+
+          img = imgs[0]
+          print("image:", img, "size:", os.path.getsize(img))
+
+          with tarfile.open(img, "r:*") as tf:
+              members = {m.name: m for m in tf.getmembers() if m.isfile()}
+              print("tar members:", sorted(members))
+
+          def member(basename):
+              for name, m in members.items():
+                  if name == basename or name.endswith("/" + basename):
+                      return m
+              return None
+
+          def read(name, length=None):
+              m = member(name)
+              if m is None:
+                  sys.exit(f"ERROR: sysupgrade tar 缺少 {name} 成员")
+              with tarfile.open(img, "r:*") as tf:
+                  f = tf.extractfile(m)
+                  return f.read(length)
+
+          control = read("CONTROL", 4096).decode(errors="replace").strip()
+          print("CONTROL:", control.replace("\n", " "))
+          if f"BOARD={board}" not in control:
+              sys.exit(f"ERROR: CONTROL 的 BOARD 不是 {board}: {control!r}")
+
+          root = member("root")
+          if root is None or root.size <= 0:
+              sys.exit("ERROR: sysupgrade tar 缺少 rootfs 成员")
+          print("root:", root.name, "size:", root.size, "bytes")
+          if read("root", 4) != b"hsqs":
+              sys.exit("ERROR: root 不是 squashfs（期望 hsqs）")
+
+          kernel = member("kernel")
+          if kernel is None or kernel.size <= 0:
+              sys.exit("ERROR: sysupgrade tar 缺少 kernel 成员")
+          print("kernel:", kernel.name, "size:", kernel.size, "bytes")
+          if kernel.size > limit:
+              sys.exit(f"ERROR: kernel 超过分区上限 {limit} 字节（{limit // 1024} KiB）")
+
+          data = read("kernel")
+
+          if fmt == "bare-fit":
+              print("kernel magic:", data[:4].hex())
+              if data[:4] != FIT_MAGIC:
+                  sys.exit("ERROR: kernel 不是裸 FIT（期望 d00dfeed）")
+          elif fmt == "vendor-slot":
+              if data[:16] != VENDOR_MAGIC:
+                  sys.exit("ERROR: kernel 缺少 0x99999999 ZTE ONU 槽头")
+              print("slot magic: 999999994444444455555555aaaaaaaa")
+              if data[FIT_OFFSET:FIT_OFFSET + 4] != FIT_MAGIC:
+                  sys.exit(f"ERROR: kernel 的 0x{FIT_OFFSET:x} 处不是 FIT（期望 d00dfeed）")
+              fit_ofs = struct.unpack_from("<I", data, 0x5C)[0]
+              rootfs_size = struct.unpack_from("<I", data, 0x6C)[0]
+              print("header fit_ofs:", hex(fit_ofs), "rootfs_size:", rootfs_size, "fit @0x1e0: ok")
+              if fit_ofs != FIT_OFFSET:
+                  sys.exit(f"ERROR: 槽头 fit_ofs={fit_ofs}，期望 {FIT_OFFSET}")
+              if rootfs_size != 0:
+                  sys.exit("ERROR: 槽头 rootfs_size != 0，kernel 槽不是纯 FIT 槽")
+          else:
+              sys.exit(f"ERROR: 未知 kernel_format: {fmt}")
+
+          itbs = sorted(glob.glob("bin/targets/zte/zx279133/*initramfs*.itb"))
+          if not itbs:
+              sys.exit("ERROR: 没有生成 *initramfs.itb（config 里 CONFIG_TARGET_ROOTFS_INITRAMFS 应已打开）")
+          for path in itbs:
+              size = os.path.getsize(path)
+              print("initramfs:", path, "size:", size)
+              if size < 1024 * 1024:
+                  sys.exit(f"ERROR: initramfs 体积异常（{size} 字节）")
+          PY
+
+      - name: Package inventory (what is actually inside)
+        run: |
+          set -euo pipefail
+          mkdir -p out
+
+          MANIFEST="$(ls bin/targets/zte/zx279133/*.manifest 2>/dev/null | head -1 || true)"
+          if [ -z "${MANIFEST}" ]; then
+            echo "ERROR: 没有生成 *.manifest，无法盘点包"
+            exit 1
+          fi
+
+          cp -v "${MANIFEST}" out/packages-installed.txt
+          awk '{print $1}' "${MANIFEST}" | sort -u > /tmp/installed.names
+
+          grep -E '^CONFIG_PACKAGE_[A-Za-z0-9_.+-]+=y$' .config \
+            | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u > out/packages-effective.txt || true
+
+          cp requested-packages.txt out/packages-requested.txt
+          : > out/packages-missing.txt
+          : > out/packages-not-removed.txt
+
+          while IFS= read -r p; do
+            [ -n "${p}" ] || continue
+            case "${p}" in
+              -*)
+                q="${p#-}"
+                if grep -qxF "${q}" /tmp/installed.names; then
+                  echo "${q}" >> out/packages-not-removed.txt
+                fi
+                ;;
+              *)
+                if ! grep -qxF "${p}" /tmp/installed.names; then
+                  echo "${p}" >> out/packages-missing.txt
+                fi
+                ;;
+            esac
+          done < requested-packages.txt
+
+          echo "== 已安装包数量 =="
+          wc -l < /tmp/installed.names
+          echo "== 请求了但产物里没有（会失败）=="
+          cat out/packages-missing.txt || true
+          echo "== 请求取消但仍存在（被强制依赖）=="
+          cat out/packages-not-removed.txt || true
+
+      - name: Collect firmware
+        if: success()
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          find bin/targets/zte/zx279133 -maxdepth 1 -type f \
+            \( -name "*.bin" -o -name "*.itb" -o -name "*.tar" \
+               -o -name "*.cpio.gz" -o -name "*.manifest" -o -name "*.buildinfo" \
+               -o -name "profiles.json" -o -name "sha256sums" \) \
+            -exec cp -v {} out/ \;
+          cp -v .config out/build.config
+          ls -lh out
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ inputs.cache_key }}
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload firmware
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Package gate
+        if: success()
+        run: |
+          set -euo pipefail
+          if [ -s out/packages-missing.txt ]; then
+            echo "ERROR: 下列请求的包在产物 manifest 里不存在（构建成功但没装进去）:"
+            cat out/packages-missing.txt
+            echo "提示：常见原因是同名包冲突（例如 luci-app-lxc）或包被 defconfig 丢弃。"
+            exit 1
+          fi
+          echo "OK: 请求的包都已在产物 manifest 中"

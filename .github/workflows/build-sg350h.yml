@@ -1,3 +1,6 @@
+---
+# 薄壳：只声明这个机型与硬件相关的常量，构建逻辑全在 build-zte-onu.yml。
+# STAR SG350H —— ZX279133 XG-PON ONU（zxboot kernel1 纯 FIT 槽 32256k + 共享 UBI）
 name: Build ImmortalWrt (STAR SG350H)
 
 on:
@@ -6,7 +9,7 @@ on:
       packages:
         description: "额外插件，逗号分隔；前缀 - 表示取消（例如 -luci-app-zte-iptv）"
         required: false
-        default: "luci-app-zte-iptv,luci-app-fwupdate,fwupdate,luci-app-lxc,luci-app-prism"
+        default: ""
         type: string
       extra_feeds:
         description: "额外 feed，单行；多条用分号分隔（例如 src-git lucky https://github.com/gdy666/luci-app-lucky.git）"
@@ -19,335 +22,29 @@ on:
         default: ""
         type: string
       extra_config:
-        description: "追加到 .config 的配置行（可留空；分号分隔多条）"
+        description: "追加到 .config 的配置行（分号分隔多条）"
         required: false
         default: ""
         type: string
-
-permissions:
-  contents: read
 
 concurrency:
   group: immortalwrt-sg350h-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  EXTRA_PACKAGES: ${{ github.event.inputs.packages }}
-  EXTRA_FEEDS: ${{ github.event.inputs.extra_feeds }}
-  EXTRA_CONFIG: ${{ github.event.inputs.extra_config }}
-  MAKE_JOBS: ${{ github.event.inputs.make_jobs }}
-
 jobs:
   build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Free disk space
-        # 固定到 v1.3.1 的 commit，避免 @main 漂移
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: false
-
-      - name: Environment
-        run: |
-          df -h /
-          nproc
-          free -h
-          uname -a
-
-      - name: Install build dependencies
-        shell: bash
-        run: |
-          sudo apt-get update
-          PKGS=(
-            build-essential bison flex gettext texinfo libncurses-dev
-            unzip rsync bc scons python3 python3-pip python3-setuptools
-            python3-ply python3-pyelftools python3-docutils python3-dev
-            git subversion libssl-dev libelf-dev libltdl-dev libtool
-            autoconf automake pkg-config gawk gperf wget cpio patch
-            device-tree-compiler ccache ecj fastjar libglib2.0-dev
-            libgmp3-dev libmpc-dev libmpfr-dev zlib1g-dev libyaml-dev
-            swig xmlto help2man intltool squashfs-tools zstd lz4 xz-utils
-            file vim-common upx-ucl lrzsz genisoimage qemu-utils re2c
-            haveged antlr3 asciidoc ack dwarves clang lld llvm ninja-build cmake
-            zip time
-          )
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}" || {
-            echo "批量安装失败，逐个重试"
-            for p in "${PKGS[@]}"; do
-              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$p" || echo "missing: $p"
-            done
-          }
-
-      - name: Select parallelism
-        run: |
-          if [ -n "${MAKE_JOBS}" ]; then
-            case "${MAKE_JOBS}" in
-              *[!0-9]*) echo "ERROR: make_jobs 必须是数字"; exit 1 ;;
-            esac
-            JOBS="${MAKE_JOBS}"
-          else
-            JOBS="$(nproc)"
-          fi
-          [ "${JOBS}" -ge 1 ] 2>/dev/null || {
-            echo "ERROR: make_jobs 必须 >= 1"
-            exit 1
-          }
-          echo "JOBS=${JOBS}" | tee -a "$GITHUB_ENV"
-
-      - name: Cache downloads
-        uses: actions/cache@v4
-        with:
-          path: dl
-          key: dl-sg350h-${{ hashFiles('feeds.conf.default') }}
-          restore-keys: |
-            dl-sg350h-
-
-      - name: Cache ccache
-        uses: actions/cache@v4
-        with:
-          # ZWRT 的 CONFIG_CCACHE 默认把缓存放在 $(TOPDIR)/.ccache
-          path: .ccache
-          key: ccache-sg350h-${{ github.run_id }}
-          restore-keys: |
-            ccache-sg350h-
-
-      - name: Prepare feeds
-        run: |
-          cp -f feeds.conf.default feeds.conf
-          if [ -n "${EXTRA_FEEDS}" ]; then
-            printf '%s\n' "${EXTRA_FEEDS}" \
-              | tr ';' '\n' \
-              | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
-              | sed '/^$/d' \
-              >> feeds.conf
-          fi
-          echo "== feeds.conf =="
-          cat feeds.conf
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-          # ZWRT 在 package/utils/luci-app-lxc 自带一份改过的 luci-app-lxc，
-          # luci feed 里还有一份同名包。两份同时存在时 Kconfig 看到重复定义，
-          # CONFIG_PACKAGE_luci-app-lxc 会被静默丢掉。
-          ./scripts/feeds uninstall luci-app-lxc || true
-          if [ -e package/feeds/luci/luci-app-lxc ] || [ -L package/feeds/luci/luci-app-lxc ]; then
-            echo "ERROR: luci-app-lxc 的 feed 副本仍在，Kconfig 会丢弃该包"
-            exit 1
-          fi
-
-      - name: Generate .config
-        run: |
-          CONFIG_SRC=""
-          for p in config/sg350h.config configs/sg350h.config; do
-            if [ -f "$p" ]; then
-              CONFIG_SRC="$p"
-              break
-            fi
-          done
-
-          if [ -n "${CONFIG_SRC}" ]; then
-            cp "${CONFIG_SRC}" .config
-            echo "using ${CONFIG_SRC}"
-          else
-            echo "WARNING: 未找到 config/sg350h.config，使用 workflow 内置默认配置"
-            cat > .config <<'EOF'
-          # STAR SG350H (ZX279133 XG-PON ONU, zxboot kernel1 32MiB + shared UBI)
-          CONFIG_TARGET_zte=y
-          CONFIG_TARGET_zte_zx279133=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
-          CONFIG_TARGET_ROOTFS_SQUASHFS=y
-          CONFIG_TARGET_ROOTFS_INITRAMFS=y
-          CONFIG_DEVEL=y
-          CONFIG_CCACHE=y
-          CONFIG_LXC_KERNEL_OPTIONS=y
-          CONFIG_LXC_NETWORKING=y
-          EOF
-          fi
-
-          if [ -n "${EXTRA_CONFIG}" ]; then
-            printf '%s\n' "${EXTRA_CONFIG}" | tr ';' '\n' >> .config
-            printf '%s\n' "== extra_config =="
-            printf '%s\n' "${EXTRA_CONFIG}"
-          fi
-
-          PKG_LIST="$(printf '%s\n' "${EXTRA_PACKAGES}" \
-            | tr ',' '\n' \
-            | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
-            | sed '/^$/d' \
-            | awk '{ k=$0; sub(/^-/, "", k); a[k]=$0 } END { for (k in a) print a[k] }')"
-
-          if [ -n "${PKG_LIST}" ]; then
-            printf '%s\n' "${PKG_LIST}" \
-              | while IFS= read -r p; do
-                  case "$p" in
-                    -*) echo "CONFIG_PACKAGE_${p#-}=n" ;;
-                    *)  echo "CONFIG_PACKAGE_${p}=y" ;;
-                  esac
-                done >> .config
-            printf '%s\n' "== packages =="
-            printf '%s\n' "${PKG_LIST}"
-          fi
-
-          make defconfig
-
-          grep -q 'CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y' .config || {
-            echo "ERROR: star_sg350h profile 未生效，检查仓库是否已同步到包含该机型的 master"
-            exit 1
-          }
-
-          echo "== target =="
-          grep -E 'CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)|DEVICE_star_sg350h' .config || true
-
-          echo "== requested packages =="
-          if [ -n "${PKG_LIST}" ]; then
-            for p in ${PKG_LIST}; do
-              case "$p" in
-                -*)
-                  q="${p#-}"
-                  if grep -q "^CONFIG_PACKAGE_${q}=y$" .config; then
-                    echo "WARNING: 无法取消（被 Config.in 的 select PACKAGE_... 强制）: ${q}"
-                  fi
-                  ;;
-                *)
-                  grep -q "^CONFIG_PACKAGE_${p}=y$" .config || {
-                    echo "ERROR: 请求的包未被选中（名字错误、feed 缺失或被 defconfig 丢弃）: ${p}"
-                    exit 1
-                  }
-                  ;;
-              esac
-            done
-          fi
-
-      - name: Download source packages
-        run: |
-          make download -j"${JOBS}" || make download -j1
-
-      - name: Build firmware
-        run: |
-          set -o pipefail
-          make -j"${JOBS}" 2>&1 | tee build.log
-
-      - name: Verify sysupgrade artifact
-        run: |
-          python3 - <<'PY'
-          import glob
-          import os
-          import struct
-          import sys
-          import tarfile
-
-          # SG350H 走 zxboot kernel1 纯 FIT 槽：tar 里的 kernel 是
-          # 0x99999999 ZTE ONU 槽头 + 0x1E0 处的裸 FIT（不是裸 FIT 打头）。
-          VENDOR_MAGIC = bytes.fromhex("999999994444444455555555aaaaaaaa")
-          FIT_MAGIC = b"\xd0\x0d\xfe\xed"
-          FIT_OFFSET = 0x1E0
-          KERNEL_LIMIT = 32256 * 1024   # Kernel/Default: KERNEL_SIZE := 32256k
-
-          imgs = sorted(glob.glob("bin/targets/zte/zx279133/*squashfs-sysupgrade.bin"))
-          if not imgs:
-              sys.exit("ERROR: 没有生成 *squashfs-sysupgrade.bin")
-
-          img = imgs[0]
-          print("image:", img, "size:", os.path.getsize(img))
-
-          try:
-              with tarfile.open(img, "r:*") as tf:
-                  members = {m.name: m for m in tf.getmembers() if m.isfile()}
-                  print("tar members:", sorted(members))
-          except tarfile.TarError as e:
-              sys.exit(f"ERROR: 无法解析 sysupgrade tar: {e}")
-
-          def member(basename):
-              for name, m in members.items():
-                  if name == basename or name.endswith("/" + basename):
-                      return m
-              return None
-
-          def read(name, length=None):
-              m = member(name)
-              if m is None:
-                  sys.exit(f"ERROR: sysupgrade tar 缺少 {name} 成员")
-              with tarfile.open(img, "r:*") as tf:
-                  f = tf.extractfile(m)
-                  return f.read() if length is None else f.read(length)
-
-          control = read("CONTROL", 4096).decode(errors="replace").strip()
-          print("CONTROL:", control)
-          if "BOARD=star_sg350h" not in control:
-              sys.exit(f"ERROR: CONTROL 不是 star_sg350h: {control!r}")
-
-          root = member("root")
-          if root is None or root.size <= 0:
-              sys.exit("ERROR: sysupgrade tar 缺少 rootfs 成员")
-          print("root:", root.name, "size:", root.size, "bytes")
-          root_magic = read("root", 4)
-          print("root magic:", root_magic.hex())
-          if root_magic != b"hsqs":
-              sys.exit("ERROR: root 不是 squashfs（期望 hsqs）")
-
-          kernel = member("kernel")
-          if kernel is None or kernel.size <= 0:
-              sys.exit("ERROR: sysupgrade tar 缺少 kernel 成员")
-          print("kernel:", kernel.name, "size:", kernel.size, "bytes")
-          if kernel.size > KERNEL_LIMIT:
-              sys.exit(f"ERROR: kernel 超过 kernel1 槽可用上限 {KERNEL_LIMIT} 字节")
-
-          with tarfile.open(img, "r:*") as tf:
-              data = tf.extractfile(kernel).read()
-          if data[:16] != VENDOR_MAGIC:
-              sys.exit("ERROR: kernel 缺少 0x99999999 ZTE ONU 槽头")
-          print("slot magic: 999999994444444455555555aaaaaaaa")
-          if data[FIT_OFFSET:FIT_OFFSET + 4] != FIT_MAGIC:
-              sys.exit(f"ERROR: kernel 的 0x{FIT_OFFSET:x} 处不是 FIT（期望 d00dfeed）")
-          print(f"fit @0x{FIT_OFFSET:x}: d00dfeed")
-
-          fit_ofs = struct.unpack_from("<I", data, 0x5C)[0]
-          rootfs_size = struct.unpack_from("<I", data, 0x6C)[0]
-          print("header fit_ofs:", hex(fit_ofs), "rootfs_size:", rootfs_size)
-          if fit_ofs != FIT_OFFSET:
-              sys.exit(f"ERROR: 槽头 fit_ofs={fit_ofs}，期望 {FIT_OFFSET}")
-          if rootfs_size != 0:
-              sys.exit("ERROR: 槽头 rootfs_size != 0，kernel1 不是纯 FIT 槽")
-          PY
-
-      - name: Upload build log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-sg350h
-          path: build.log
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Collect firmware
-        if: success()
-        run: |
-          mkdir -p out
-          find bin/targets/zte/zx279133 -maxdepth 1 -type f \
-            \( -name "*.bin" -o -name "*.itb" -o -name "*.tar" \
-               -o -name "*.cpio.gz" -o -name "*.manifest" -o -name "*.buildinfo" \
-               -o -name "profiles.json" -o -name "sha256sums" \) \
-            -exec cp -v {} out/ \;
-          cp -v .config out/build.config
-          ls -lh out
-
-      - name: Upload firmware
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: immortalwrt-star-sg350h
-          path: out/*
-          if-no-files-found: error
-          retention-days: 30
+    uses: ./.github/workflows/build-zte-onu.yml
+    permissions:
+      contents: read
+    with:
+      device: "star_sg350h"
+      config_file: "config/sg350h.config"
+      board: "star_sg350h"
+      kernel_format: "vendor-slot"
+      kernel_limit_kb: "32256"
+      cache_key: "sg350h"
+      artifact_name: "immortalwrt-star-sg350h"
+      packages: ${{ inputs.packages }}
+      extra_feeds: ${{ inputs.extra_feeds }}
+      make_jobs: ${{ inputs.make_jobs }}
+      extra_config: ${{ inputs.extra_config }}

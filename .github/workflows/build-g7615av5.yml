@@ -1,3 +1,6 @@
+---
+# 薄壳：只声明这个机型与硬件相关的常量，构建逻辑全在 build-zte-onu.yml。
+# ZTE G7615AV5 —— ZX279133 FTTR 主网关（16MiB 裸 FIT kernel + 共享 UBI）
 name: Build ImmortalWrt (ZTE G7615AV5)
 
 on:
@@ -6,7 +9,7 @@ on:
       packages:
         description: "额外插件，逗号分隔；前缀 - 表示取消（例如 -luci-app-zte-iptv）"
         required: false
-        default: "luci-app-zte-iptv,luci-app-fwupdate,fwupdate,luci-app-lxc,luci-app-prism"
+        default: ""
         type: string
       extra_feeds:
         description: "额外 feed，单行；多条用分号分隔（例如 src-git lucky https://github.com/gdy666/luci-app-lucky.git）"
@@ -18,276 +21,30 @@ on:
         required: false
         default: ""
         type: string
-
-permissions:
-  contents: read
+      extra_config:
+        description: "追加到 .config 的配置行（分号分隔多条）"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: immortalwrt-g7615av5-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  EXTRA_PACKAGES: ${{ github.event.inputs.packages }}
-  EXTRA_FEEDS: ${{ github.event.inputs.extra_feeds }}
-  MAKE_JOBS: ${{ github.event.inputs.make_jobs }}
-
 jobs:
   build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Free disk space
-        # 固定到 v1.3.1 的 commit，避免 @main 漂移
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: false
-
-      - name: Environment
-        run: |
-          df -h /
-          nproc
-          free -h
-          uname -a
-
-      - name: Install build dependencies
-        shell: bash
-        run: |
-          sudo apt-get update
-          PKGS=(
-            build-essential bison flex gettext texinfo libncurses-dev
-            unzip rsync bc scons python3 python3-pip python3-setuptools
-            python3-ply python3-pyelftools python3-docutils python3-dev
-            git subversion libssl-dev libelf-dev libltdl-dev libtool
-            autoconf automake pkg-config gawk gperf wget cpio patch
-            device-tree-compiler ccache ecj fastjar libglib2.0-dev
-            libgmp3-dev libmpc-dev libmpfr-dev zlib1g-dev libyaml-dev
-            swig xmlto help2man intltool squashfs-tools zstd lz4 xz-utils
-            file vim-common upx-ucl lrzsz genisoimage qemu-utils re2c
-            haveged antlr3 asciidoc ack dwarves clang lld llvm ninja-build cmake
-            zip time
-          )
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}" || {
-            echo "批量安装失败，逐个重试"
-            for p in "${PKGS[@]}"; do
-              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$p" || echo "missing: $p"
-            done
-          }
-
-      - name: Select parallelism
-        run: |
-          if [ -n "${MAKE_JOBS}" ]; then
-            case "${MAKE_JOBS}" in
-              *[!0-9]*) echo "ERROR: make_jobs 必须是数字"; exit 1 ;;
-            esac
-            JOBS="${MAKE_JOBS}"
-          else
-            JOBS="$(nproc)"
-          fi
-          [ "${JOBS}" -ge 1 ] 2>/dev/null || {
-            echo "ERROR: make_jobs 必须 >= 1"
-            exit 1
-          }
-          echo "JOBS=${JOBS}" | tee -a "$GITHUB_ENV"
-
-      - name: Cache downloads
-        uses: actions/cache@v4
-        with:
-          path: dl
-          key: dl-g7615av5-${{ hashFiles('feeds.conf.default') }}
-          restore-keys: |
-            dl-g7615av5-
-
-      - name: Cache ccache
-        uses: actions/cache@v4
-        with:
-          # ZWRT 的 CONFIG_CCACHE 默认把缓存放在 $(TOPDIR)/.ccache
-          path: .ccache
-          key: ccache-g7615av5-${{ github.run_id }}
-          restore-keys: |
-            ccache-g7615av5-
-
-      - name: Prepare feeds
-        run: |
-          cp -f feeds.conf.default feeds.conf
-          if [ -n "${EXTRA_FEEDS}" ]; then
-            printf '%s\n' "${EXTRA_FEEDS}" \
-              | tr ';' '\n' \
-              | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
-              | sed '/^$/d' \
-              >> feeds.conf
-          fi
-          echo "== feeds.conf =="
-          cat feeds.conf
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
-      - name: Generate .config
-        run: |
-          CONFIG_SRC=""
-          for p in config/g7615av5.config configs/g7615av5.config; do
-            if [ -f "$p" ]; then
-              CONFIG_SRC="$p"
-              break
-            fi
-          done
-
-          if [ -n "${CONFIG_SRC}" ]; then
-            cp "${CONFIG_SRC}" .config
-            echo "using ${CONFIG_SRC}"
-          else
-            echo "WARNING: 未找到 config/g7615av5.config，使用 workflow 内置默认配置"
-            cat > .config <<'EOF'
-          # ZTE G7615AV5 (ZX279133 FTTR, vid=104)
-          CONFIG_TARGET_zte=y
-          CONFIG_TARGET_zte_zx279133=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615av5=y
-          CONFIG_TARGET_ROOTFS_SQUASHFS=y
-          CONFIG_TARGET_ROOTFS_INITRAMFS=y
-          CONFIG_DEVEL=y
-          CONFIG_CCACHE=y
-          EOF
-          fi
-
-          PKG_LIST="$(printf '%s\n' "${EXTRA_PACKAGES}" \
-            | tr ',' '\n' \
-            | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
-            | sed '/^$/d' \
-            | awk '{ k=$0; sub(/^-/, "", k); a[k]=$0 } END { for (k in a) print a[k] }')"
-
-          if [ -n "${PKG_LIST}" ]; then
-            printf '%s\n' "${PKG_LIST}" \
-              | while IFS= read -r p; do
-                  case "$p" in
-                    -*) echo "CONFIG_PACKAGE_${p#-}=n" ;;
-                    *)  echo "CONFIG_PACKAGE_${p}=y" ;;
-                  esac
-                done >> .config
-            printf '%s\n' "== packages =="
-            printf '%s\n' "${PKG_LIST}"
-          fi
-
-          make defconfig
-
-          grep -q 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615av5=y' .config || {
-            echo "ERROR: zte_g7615av5 profile 未生效，检查仓库是否已同步到包含该机型的 master"
-            exit 1
-          }
-
-          echo "== target =="
-          grep -E 'CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)|DEVICE_zte_g7615av5' .config || true
-
-          echo "== requested packages =="
-          if [ -n "${PKG_LIST}" ]; then
-            for p in ${PKG_LIST}; do
-              case "$p" in
-                -*)
-                  q="${p#-}"
-                  if grep -q "^CONFIG_PACKAGE_${q}=y$" .config; then
-                    echo "WARNING: 无法取消（被 Config.in 的 select PACKAGE_... 强制）: ${q}"
-                  fi
-                  ;;
-                *)
-                  grep -q "^CONFIG_PACKAGE_${p}=y$" .config \
-                    || echo "WARNING: 包未被选中（名字错误、feed 缺失或被 defconfig 丢弃）: ${p}"
-                  ;;
-              esac
-            done
-          fi
-
-      - name: Download source packages
-        run: |
-          make download -j"${JOBS}" || make download -j1
-
-      - name: Build firmware
-        run: |
-          set -o pipefail
-          make -j"${JOBS}" 2>&1 | tee build.log
-
-      - name: Verify sysupgrade artifact
-        run: |
-          python3 - <<'PY'
-          import glob
-          import os
-          import sys
-          import tarfile
-
-          imgs = sorted(glob.glob("bin/targets/zte/zx279133/*squashfs-sysupgrade.bin"))
-          if not imgs:
-              sys.exit("ERROR: 没有生成 *squashfs-sysupgrade.bin")
-
-          img = imgs[0]
-          print("image:", img, "size:", os.path.getsize(img))
-
-          try:
-              with tarfile.open(img, "r:*") as tf:
-                  members = {m.name: m for m in tf.getmembers() if m.isfile()}
-                  print("tar members:", sorted(members))
-          except tarfile.TarError as e:
-              sys.exit(f"ERROR: 无法解析 sysupgrade tar: {e}")
-
-          def member(basename):
-              for name, m in members.items():
-                  if name == basename or name.endswith("/" + basename):
-                      return m
-              return None
-
-          root = member("root")
-          if root is None or root.size <= 0:
-              sys.exit("ERROR: sysupgrade tar 缺少 rootfs（UBI）成员")
-          print("root:", root.name, "size:", root.size, "bytes")
-
-          kernel = member("kernel")
-          if kernel is None or kernel.size <= 0:
-              sys.exit("ERROR: sysupgrade tar 缺少 kernel 成员")
-          print("kernel:", kernel.name, "size:", kernel.size, "bytes")
-          if kernel.size > 16 * 1024 * 1024:
-              sys.exit("ERROR: kernel 超过 16MiB kernel 分区，设备端会拒绝")
-
-          with tarfile.open(img, "r:*") as tf:
-              magic = tf.extractfile(kernel).read(4)
-          print("kernel magic:", magic.hex())
-          if magic != b"\xd0\x0d\xfe\xed":
-              sys.exit("ERROR: kernel 不是裸 FIT（期望 d00dfeed）")
-          PY
-
-      - name: Upload build log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-g7615av5
-          path: build.log
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Collect firmware
-        if: success()
-        run: |
-          mkdir -p out
-          find bin/targets/zte/zx279133 -maxdepth 1 -type f \
-            \( -name "*.bin" -o -name "*.itb" -o -name "*.tar" \
-               -o -name "*.manifest" -o -name "*.buildinfo" \
-               -o -name "profiles.json" -o -name "sha256sums" \) \
-            -exec cp -v {} out/ \;
-          cp -v .config out/build.config
-          ls -lh out
-
-      - name: Upload firmware
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: immortalwrt-zte-g7615av5
-          path: out/*
-          if-no-files-found: error
-          retention-days: 30
+    uses: ./.github/workflows/build-zte-onu.yml
+    permissions:
+      contents: read
+    with:
+      device: "zte_g7615av5"
+      config_file: "config/g7615av5.config"
+      board: "zte_g7615av5"
+      kernel_format: "bare-fit"
+      kernel_limit_kb: "16384"
+      cache_key: "g7615av5"
+      artifact_name: "immortalwrt-zte-g7615av5"
+      packages: ${{ inputs.packages }}
+      extra_feeds: ${{ inputs.extra_feeds }}
+      make_jobs: ${{ inputs.make_jobs }}
+      extra_config: ${{ inputs.extra_config }}
