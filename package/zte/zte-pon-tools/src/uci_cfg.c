@@ -613,7 +613,8 @@ uint8_t zte_mode_from_str(const char *s)
 	if (!strcasecmp(s, "10gepon_sym") || !strcasecmp(s, "10gepon-sym") ||
 	    !strcmp(s, "4"))
 		return ZTE_PON_MODE_10GEPON_SYM;
-	if (!strcasecmp(s, "epon") || !strcasecmp(s, "epon-1g") || !strcmp(s, "0"))
+	if (!strcasecmp(s, "epon") || !strcasecmp(s, "epon-1g") ||
+	    !strcasecmp(s, "1gepon") || !strcmp(s, "0"))
 		return ZTE_PON_MODE_EPON;
 	return ZTE_PON_MODE_XGPON;
 }
@@ -936,6 +937,12 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 	static const uint8_t magic[8] = { 'T', 'A', 'G', 'H', '0', '2', '0', '1' };
 	ssize_t pos = -1;
 	char gpon_pw[24] = { 0 };
+	char sky_gpon_pw[24] = { 0 };
+	char raw_2180[36] = { 0 };
+	char raw_2181[36] = { 0 };
+	char raw_2182[36] = { 0 };
+	char raw_2183[64] = { 0 };
+	char alt_mac[18] = { 0 };
 	size_t i, cur;
 
 	if (!buf || !out || len < 26)
@@ -977,6 +984,15 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 					 val[0], val[1], val[2],
 					 val[3], val[4], val[5]);
 			break;
+		case 32769:
+			if (vlen >= 6 &&
+			    (val[0] & 0x01U) == 0 &&
+			    (val[0] | val[1] | val[2] | val[3] | val[4] | val[5]) != 0)
+				snprintf(alt_mac, sizeof(alt_mac),
+					 "%02x:%02x:%02x:%02x:%02x:%02x",
+					 val[0], val[1], val[2],
+					 val[3], val[4], val[5]);
+			break;
 		case 512:
 			tagh_copy_ascii(val, vlen, out->sn, sizeof(out->sn), false);
 			break;
@@ -990,6 +1006,10 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 			tagh_copy_ascii(val, vlen, out->model,
 					sizeof(out->model), true);
 			break;
+		case 2183:
+			tagh_copy_ascii(val, vlen, raw_2183,
+					sizeof(raw_2183), true);
+			break;
 		case 2176:
 			tagh_copy_ascii(val, vlen, out->vendor_id,
 					sizeof(out->vendor_id), false);
@@ -998,27 +1018,64 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 			tagh_copy_ascii(val, vlen, out->vssn,
 					sizeof(out->vssn), false);
 			break;
+		case 2178:
+			tagh_copy_ascii(val, vlen, sky_gpon_pw,
+					sizeof(sky_gpon_pw), false);
+			break;
 		case 2179:
 			tagh_copy_ascii(val, vlen, out->regid,
 					sizeof(out->regid), false);
 			break;
 		case 2180:
-			tagh_copy_ascii(val, vlen, gpon_pw,
-					sizeof(gpon_pw), false);
+			tagh_copy_ascii(val, vlen, raw_2180,
+					sizeof(raw_2180), false);
 			break;
 		case 2181:
-			tagh_copy_ascii(val, vlen, out->loid,
-					sizeof(out->loid), false);
+			tagh_copy_ascii(val, vlen, raw_2181,
+					sizeof(raw_2181), false);
 			break;
 		case 2182:
-			tagh_copy_ascii(val, vlen, out->loid_passwd,
-					sizeof(out->loid_passwd), false);
+			tagh_copy_ascii(val, vlen, raw_2182,
+					sizeof(raw_2182), false);
 			break;
 		default:
 			break;
 		}
 		cur += 6 + vlen;
 	}
+
+	if (!out->mac[0] && alt_mac[0])
+		snprintf(out->mac, sizeof(out->mac), "%s", alt_mac);
+
+	/*
+	 * Reconcile OEM TAGH0201 vendor sub-schemas (verified from sismac/setmac):
+	 *  - Skyworth ("SKYW"): 2178=GPONPWD, 2180=PONLOID, 2181=PONPASSWD,
+	 *    2182=EPONSN (8-hex VSSN), 2183=MODELID.
+	 *  - ZTE ("ZTEG" / generic): 2180=GPONPWD, 2181=LOID, 2182=LOID_PASSWD,
+	 *    2183=FirstUseDate (CMCC) or PSK (CT) — never model.
+	 */
+	if (strncasecmp(out->vendor_id, "SKYW", 4U) == 0 ||
+	    strncasecmp(out->sn, "SKYW", 4U) == 0) {
+		snprintf(gpon_pw, sizeof(gpon_pw), "%s", sky_gpon_pw);
+		snprintf(out->loid, sizeof(out->loid), "%s", raw_2180);
+		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%s", raw_2181);
+		if (!out->vssn[0] && raw_2182[0])
+			snprintf(out->vssn, sizeof(out->vssn), "%s", raw_2182);
+		if (!out->model[0] && raw_2183[0])
+			snprintf(out->model, sizeof(out->model), "%s", raw_2183);
+	} else {
+		snprintf(gpon_pw, sizeof(gpon_pw), "%.*s",
+			 (int)(sizeof(gpon_pw) - 1), raw_2180);
+		snprintf(out->loid, sizeof(out->loid), "%.*s",
+			 (int)(sizeof(out->loid) - 1), raw_2181);
+		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%.*s",
+			 (int)(sizeof(out->loid_passwd) - 1), raw_2182);
+	}
+	zte_secure_zero(sky_gpon_pw, sizeof(sky_gpon_pw));
+	zte_secure_zero(raw_2180, sizeof(raw_2180));
+	zte_secure_zero(raw_2181, sizeof(raw_2181));
+	zte_secure_zero(raw_2182, sizeof(raw_2182));
+	zte_secure_zero(raw_2183, sizeof(raw_2183));
 
 	/*
 	 * On boards like G7615 CU (V1.1), tag 512 holds a 19-char factory/board
@@ -1049,6 +1106,10 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		snprintf(out->vendor_id, sizeof(out->vendor_id), "%.4s", out->sn);
 		snprintf(out->vssn, sizeof(out->vssn), "%.8s", out->sn + 4);
 	}
+
+	if (!out->loid[0] && out->vssn[0] &&
+	    strcasecmp(out->loid_passwd, out->vssn) == 0)
+		zte_secure_zero(out->loid_passwd, sizeof(out->loid_passwd));
 
 	if (out->loid[0] && !out->loid_passwd[0] && gpon_pw[0])
 		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%s", gpon_pw);
@@ -1254,68 +1315,76 @@ int zte_load_factory_info(struct zte_factory_info *out, bool force_refresh)
 
 	{
 		static const char * const part_names[] = {
-			"parameter tags", "parameter_tags", "tagparam"
+			"parameter tags", "parameter_tags", "tagparam", "wlan"
 		};
-		const char *matched_part = NULL;
+		char first_idx[32] = "";
+		bool any_part = false;
 		size_t pi;
 
 		for (pi = 0; pi < sizeof(part_names) / sizeof(part_names[0]); pi++) {
 			if (zte_find_mtd_dev(part_names[pi], dev_path,
 					     sizeof(dev_path), idx_name,
-					     sizeof(idx_name)) == 0) {
-				matched_part = part_names[pi];
+					     sizeof(idx_name)) != 0)
+				continue;
+
+			if (!any_part) {
+				any_part = true;
+				snprintf(first_idx, sizeof(first_idx), "%s", idx_name);
+				if (access("/tagparam/paramtag", R_OK) == 0)
+					ret = parse_paramtag_file("/tagparam/paramtag", out);
+			}
+
+#ifdef __linux__
+			/* PON ONUs store (/tagparam)/paramtag inside a read-only JFFS2 partition. */
+			if (ret != 0 && strncmp(idx_name, "mtd", 3) == 0 &&
+			    isdigit((unsigned char)idx_name[3])) {
+				int idx_num = atoi(idx_name + 3);
+				char blk_dev[64], mtd_src[64], mnt_dir[64], fpath[128];
+				struct stat sb;
+				bool mounted = false;
+
+				snprintf(blk_dev, sizeof(blk_dev), "/dev/mtdblock%d", idx_num);
+				if (stat(blk_dev, &sb) != 0)
+					(void)mknod(blk_dev, S_IFBLK | 0600, makedev(31, idx_num));
+
+				snprintf(mtd_src, sizeof(mtd_src), "mtd:%s", part_names[pi]);
+				snprintf(mnt_dir, sizeof(mnt_dir), "/tmp/zte-paramtag-%d", (int)getpid());
+				if (mkdir(mnt_dir, 0700) == 0) {
+					if (mount(blk_dev, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0 ||
+					    mount(mtd_src, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0 ||
+					    mount(idx_name, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0) {
+						mounted = true;
+					}
+					if (mounted) {
+						snprintf(fpath, sizeof(fpath), "%s/tagparam/paramtag", mnt_dir);
+						ret = parse_paramtag_file(fpath, out);
+						if (ret != 0) {
+							snprintf(fpath, sizeof(fpath), "%s/paramtag", mnt_dir);
+							ret = parse_paramtag_file(fpath, out);
+						}
+						(void)umount(mnt_dir);
+					}
+					(void)rmdir(mnt_dir);
+				}
+			}
+#endif
+			if (ret != 0)
+				ret = parse_paramtag_file(dev_path, out);
+			if (ret == 0) {
+				snprintf(out->param_part, sizeof(out->param_part), "%s", idx_name);
 				break;
 			}
 		}
-		if (!matched_part) {
+
+		if (!any_part) {
 			snprintf(out->param_part, sizeof(out->param_part), "missing");
 			read_sysinfo_model(out->model, sizeof(out->model));
 			read_fallback_hw_ver(out);
 			return -ENOENT;
 		}
-		snprintf(out->param_part, sizeof(out->param_part), "%s", idx_name);
-
-		if (access("/tagparam/paramtag", R_OK) == 0)
-			ret = parse_paramtag_file("/tagparam/paramtag", out);
-
-#ifdef __linux__
-		/* PON ONUs store (/tagparam)/paramtag inside a read-only JFFS2 partition. */
-		if (ret != 0 && strncmp(idx_name, "mtd", 3) == 0 &&
-		    isdigit((unsigned char)idx_name[3])) {
-			int idx_num = atoi(idx_name + 3);
-			char blk_dev[64], mtd_src[64], mnt_dir[64], fpath[128];
-			struct stat sb;
-			bool mounted = false;
-
-			snprintf(blk_dev, sizeof(blk_dev), "/dev/mtdblock%d", idx_num);
-			if (stat(blk_dev, &sb) != 0)
-				(void)mknod(blk_dev, S_IFBLK | 0600, makedev(31, idx_num));
-
-			snprintf(mtd_src, sizeof(mtd_src), "mtd:%s", matched_part);
-			snprintf(mnt_dir, sizeof(mnt_dir), "/tmp/zte-paramtag-%d", (int)getpid());
-			if (mkdir(mnt_dir, 0700) == 0) {
-				if (mount(blk_dev, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0 ||
-				    mount(mtd_src, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0 ||
-				    mount(idx_name, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0) {
-					mounted = true;
-				}
-				if (mounted) {
-					snprintf(fpath, sizeof(fpath), "%s/tagparam/paramtag", mnt_dir);
-					ret = parse_paramtag_file(fpath, out);
-					if (ret != 0) {
-						snprintf(fpath, sizeof(fpath), "%s/paramtag", mnt_dir);
-						ret = parse_paramtag_file(fpath, out);
-					}
-					(void)umount(mnt_dir);
-				}
-				(void)rmdir(mnt_dir);
-			}
-		}
-#endif
+		if (ret != 0)
+			snprintf(out->param_part, sizeof(out->param_part), "%s", first_idx);
 	}
-
-	if (ret != 0)
-		ret = parse_paramtag_file(dev_path, out);
 
 	if (!out->model[0])
 		read_sysinfo_model(out->model, sizeof(out->model));
@@ -1705,6 +1774,9 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 	} else if (!strcmp(key, "equipment_id") && *val &&
 		   (!only_if_empty || !cfg->equipment_id[0])) {
 		snprintf(cfg->equipment_id, sizeof(cfg->equipment_id), "%s", val);
+	} else if ((!strcmp(key, "onu_model") || !strcmp(key, "short_model")) &&
+		   *val && (!only_if_empty || !cfg->onu_model[0])) {
+		snprintf(cfg->onu_model, sizeof(cfg->onu_model), "%s", val);
 	} else if (!strcmp(key, "hardware_version") && *val &&
 		   (!only_if_empty || !cfg->hw_ver[0])) {
 		snprintf(cfg->hw_ver, sizeof(cfg->hw_ver), "%s", val);
@@ -1879,12 +1951,184 @@ static bool detect_pon_netdev(char *out, size_t out_sz)
 	return false;
 }
 
+const char *zte_get_net_cfg_path(void)
+{
+	const char *env = getenv("ZTE_PON_NET_CFG_PATH");
+
+	return (env && *env) ? env : "/etc/config/network";
+}
+
+static bool uci_val_is_true(const char *s)
+{
+	return s && (!strcmp(s, "1") || !strcasecmp(s, "true") ||
+		     !strcasecmp(s, "yes") || !strcasecmp(s, "on"));
+}
+
+static bool uci_val_is_false(const char *s)
+{
+	return s && (!strcmp(s, "0") || !strcasecmp(s, "false") ||
+		     !strcasecmp(s, "no") || !strcasecmp(s, "off"));
+}
+
+struct netdev_mac_scan {
+	bool dev_found;
+	bool dev_invalid;
+	uint8_t dev_mac[6];
+	bool iface_found;
+	bool iface_invalid;
+	uint8_t iface_mac[6];
+};
+
+static void flush_net_sec(const char *ifname, const char *sec_type,
+			  const char *dev_name, const char *if_dev,
+			  const char *if_ifname, const char *if_proto,
+			  const char *if_auto, const char *if_disabled,
+			  const char *mac_str, struct netdev_mac_scan *st)
+{
+	uint8_t parsed[6];
+
+	if (!sec_type[0])
+		return;
+
+	if (!strcmp(sec_type, "device")) {
+		if (!strcmp(dev_name, ifname)) {
+			if (!mac_str[0]) {
+				st->dev_found = false;
+				st->dev_invalid = false;
+			} else if (zte_parse_mac_str(mac_str, parsed)) {
+				memcpy(st->dev_mac, parsed, 6U);
+				st->dev_found = true;
+				st->dev_invalid = false;
+			} else {
+				st->dev_found = false;
+				st->dev_invalid = true;
+			}
+		}
+		return;
+	}
+
+	if (!strcmp(sec_type, "interface")) {
+		const char *eff_dev = if_dev[0] ? if_dev : if_ifname;
+		char first_tok[32] = { 0 };
+		size_t i = 0;
+
+		if (!if_proto[0] || !strcmp(if_proto, "none"))
+			return;
+		if (uci_val_is_true(if_disabled) || uci_val_is_false(if_auto))
+			return;
+		while (eff_dev[i] && !isspace((unsigned char)eff_dev[i]) &&
+		       i + 1U < sizeof(first_tok)) {
+			first_tok[i] = eff_dev[i];
+			i++;
+		}
+		first_tok[i] = '\0';
+		if (strcmp(first_tok, ifname) != 0 || !mac_str[0])
+			return;
+		if (zte_parse_mac_str(mac_str, parsed)) {
+			memcpy(st->iface_mac, parsed, 6U);
+			st->iface_found = true;
+			st->iface_invalid = false;
+		} else {
+			st->iface_invalid = true;
+		}
+	}
+}
+
+bool zte_uci_read_netdev_mac(const char *net_cfg_path, const char *ifname,
+			     uint8_t mac_out[6], bool *invalid_out)
+{
+	FILE *fp;
+	char line[512];
+	char sec_type[64] = { 0 };
+	char dev_name[64] = { 0 };
+	char if_dev[64] = { 0 };
+	char if_ifname[64] = { 0 };
+	char if_proto[32] = { 0 };
+	char if_auto[16] = { 0 };
+	char if_disabled[16] = { 0 };
+	char mac_str[64] = { 0 };
+	struct netdev_mac_scan st;
+
+	if (invalid_out)
+		*invalid_out = false;
+	if (!ifname || !*ifname || !mac_out)
+		return false;
+
+	fp = fopen((net_cfg_path && *net_cfg_path) ?
+		   net_cfg_path : zte_get_net_cfg_path(), "r");
+	if (!fp)
+		return false;
+
+	memset(&st, 0, sizeof(st));
+	while (fgets(line, sizeof(line), fp)) {
+		char *cur = line;
+		char kw[32], t1[64], t2[128];
+
+		parse_uci_token(&cur, kw, sizeof(kw));
+		if (!kw[0])
+			continue;
+		if (!strcmp(kw, "config")) {
+			flush_net_sec(ifname, sec_type, dev_name, if_dev,
+				      if_ifname, if_proto, if_auto,
+				      if_disabled, mac_str, &st);
+			parse_uci_token(&cur, sec_type, sizeof(sec_type));
+			dev_name[0] = '\0';
+			if_dev[0] = '\0';
+			if_ifname[0] = '\0';
+			if_proto[0] = '\0';
+			if_auto[0] = '\0';
+			if_disabled[0] = '\0';
+			mac_str[0] = '\0';
+		} else if (!strcmp(kw, "option")) {
+			parse_uci_token(&cur, t1, sizeof(t1));
+			parse_uci_token(&cur, t2, sizeof(t2));
+			if (!strcmp(t1, "name"))
+				snprintf(dev_name, sizeof(dev_name), "%.*s",
+					 (int)(sizeof(dev_name) - 1U), t2);
+			else if (!strcmp(t1, "device"))
+				snprintf(if_dev, sizeof(if_dev), "%.*s",
+					 (int)(sizeof(if_dev) - 1U), t2);
+			else if (!strcmp(t1, "ifname"))
+				snprintf(if_ifname, sizeof(if_ifname), "%.*s",
+					 (int)(sizeof(if_ifname) - 1U), t2);
+			else if (!strcmp(t1, "proto"))
+				snprintf(if_proto, sizeof(if_proto), "%.*s",
+					 (int)(sizeof(if_proto) - 1U), t2);
+			else if (!strcmp(t1, "auto"))
+				snprintf(if_auto, sizeof(if_auto), "%.*s",
+					 (int)(sizeof(if_auto) - 1U), t2);
+			else if (!strcmp(t1, "disabled"))
+				snprintf(if_disabled, sizeof(if_disabled), "%.*s",
+					 (int)(sizeof(if_disabled) - 1U), t2);
+			else if (!strcmp(t1, "macaddr"))
+				snprintf(mac_str, sizeof(mac_str), "%.*s",
+					 (int)(sizeof(mac_str) - 1U), t2);
+		}
+	}
+	flush_net_sec(ifname, sec_type, dev_name, if_dev, if_ifname,
+		      if_proto, if_auto, if_disabled, mac_str, &st);
+	fclose(fp);
+
+	if (st.dev_found) {
+		memcpy(mac_out, st.dev_mac, 6U);
+		return true;
+	}
+	if (st.iface_found) {
+		memcpy(mac_out, st.iface_mac, 6U);
+		return true;
+	}
+	if (invalid_out && (st.dev_invalid || st.iface_invalid))
+		*invalid_out = true;
+	return false;
+}
+
 int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 		     const struct zte_factory_info *fac,
 		     struct zte_uci_cfg *out)
 {
 	int r1, r2;
 	char detected_dev[16] = { 0 };
+	const char *env_net_cfg;
 
 	if (!out)
 		return -EINVAL;
@@ -1931,6 +2175,31 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 		snprintf(sys_net, sizeof(sys_net), "/sys/class/net/%s", out->netdev);
 		if (stat(sys_net, &sb) != 0)
 			snprintf(out->netdev, sizeof(out->netdev), "%s", detected_dev);
+	}
+
+	/*
+	 * Authoritative PON MAC source: /etc/config/network (config device
+	 * name='<netdev>', or active bare interface on '<netdev>'). Legacy
+	 * pon.main.macaddr remains a fallback only when network has no entry.
+	 */
+	env_net_cfg = getenv("ZTE_PON_NET_CFG_PATH");
+	if ((env_net_cfg && *env_net_cfg) ||
+	    !pon_cfg_path || strcmp(pon_cfg_path, "/etc/config/pon") == 0) {
+		uint8_t net_mac[6];
+		bool net_inv = false;
+
+		if (zte_uci_read_netdev_mac(zte_get_net_cfg_path(),
+					    out->netdev, net_mac, &net_inv)) {
+			memcpy(out->pon_mac_bytes, net_mac, 6U);
+			snprintf(out->pon_mac, sizeof(out->pon_mac),
+				 "%02x:%02x:%02x:%02x:%02x:%02x",
+				 net_mac[0], net_mac[1], net_mac[2],
+				 net_mac[3], net_mac[4], net_mac[5]);
+			out->pon_mac_set = true;
+			out->pon_mac_invalid = false;
+		} else if (net_inv && !out->pon_mac_set) {
+			out->pon_mac_invalid = true;
+		}
 	}
 
 	/*
