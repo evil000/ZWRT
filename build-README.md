@@ -1,0 +1,337 @@
+# GitHub 云编译：ZWRT / ZTE PON ONU（G7615AV5 · SG350H · F7005MV3）
+
+这是给 `evil000/ZWRT` fork 用的一套文件。**不要推到上游 `fxfall/ZWRT`**，只放进自己的 fork。
+
+结构是「一个复用核心 + 三个机型薄壳」：构建逻辑只在 `build-zte-onu.yml` 里写一次，
+每个机型一个十几行的薄壳，只声明自己与硬件相关的常量（设备 symbol、kernel 格式、kernel 上限、板名）。
+上游改镜像格式或加校验点时，只改核心一处，三个机型同时生效。
+
+## 1. 目录结构
+
+```text
+your-fork/
+├── .github/workflows/
+│   ├── build-zte-onu.yml     # 复用核心（workflow_call，不在 Actions 列表里出现）
+│   ├── build-g7615av5.yml    # 薄壳：ZTE G7615AV5
+│   ├── build-sg350h.yml      # 薄壳：STAR SG350H
+│   └── build-f7005mv3.yml    # 薄壳：ZTE F7005MV3
+├── config/
+│   ├── g7615av5.config       # 与 OpenWrt 自带的 config/Config-*.in 同目录，文件名不冲突
+│   ├── sg350h.config
+│   └── f7005mv3.config
+├── build-README.md           # 本说明（放仓库根，和上游 README.md 并存不覆盖）
+└── ...（ZWRT 源码）
+```
+
+`.github` 是隐藏目录，Finder 里按 `Cmd + Shift + .` 才显示。
+本目录（`github-build/`）只放源码文件，不再保留顶层可见副本 —— 之前那种「仓库里一份 + 顶层一份」正是漂移的来源。
+
+## 2. 落地到 fork（三步）
+
+```bash
+# 1) 覆盖文件（保留目录结构；核心 + 三个薄壳 + 三份 config + 本说明）
+rsync -av --exclude '未命名文件夹' \
+  /Volumes/HikData/workspace/SG350H/github-build/ \
+  /Volumes/HikData/workspace/Github/ZWRT/
+
+# 2) 看改动，确认只碰这 8 个文件（仓库根 README.md 不会被覆盖）
+cd /Volumes/HikData/workspace/Github/ZWRT
+git status --short
+git diff --stat
+
+# 3) 提交并推送（GitHub Desktop 里点 Commit → Push 效果相同）
+git add build-README.md \
+        .github/workflows/build-zte-onu.yml \
+        .github/workflows/build-g7615av5.yml \
+        .github/workflows/build-sg350h.yml \
+        .github/workflows/build-f7005mv3.yml \
+        config/g7615av5.config config/sg350h.config config/f7005mv3.config
+git commit -m "ci: reusable ZTE ONU build core + g7615av5/sg350h/f7005mv3"
+git push origin master
+```
+
+注意：
+
+- 推的是 `origin`（`evil000/ZWRT`），不是 `upstream`（`fxfall/ZWRT`）；
+- workflow 只有出现在默认分支 `master` 时，Actions 页面才会出现 `Run workflow`；
+- `config/` 里已有 OpenWrt 自己的 `Config-build.in` 等文件，我们只新增 `*.config`，不冲突；
+- 以后同步上游（GitHub Desktop 的 `Sync fork` / merge）不会碰这些路径。
+
+## 3. 运行
+
+```text
+Actions → 选机型（Build ImmortalWrt (ZTE G7615AV5) / (STAR SG350H) / (ZTE F7005MV3)）→ Run workflow
+```
+
+四个输入（三机型完全一致）：
+
+| 输入 | 说明 | 默认 |
+|---|---|---|
+| `packages` | 额外插件，逗号分隔；前缀 `-` 取消 | **空**（只构建平台基线） |
+| `extra_feeds` | 额外 feed，单行；多条用分号 | 空 |
+| `make_jobs` | 并行编译数；4 vCPU 建议 2 或 3 | 空（`nproc`） |
+| `extra_config` | 追加到 `.config` 的原始行，分号分隔 | 空 |
+
+机型是写死的 Kconfig symbol，没有“下拉选择机型”，所以不存在“选错机型还按错的规则放行”。
+
+## 4. 默认装了什么（三层来源）
+
+镜像里的包只有三个来源，只有后两层能操作：
+
+| 层 | 内容 | 能不能取消 |
+|---|---|---|
+| **平台强制** | `target/linux/zte/image/Config.in` 的 `select PACKAGE_...`：`kmod-zte-npu`、`kmod-zte-fnoffload`、`zte-core`、`kmod-nf-flow`、`kmod-nft-offload`、`kmod-nft-compat`、`kmod-ipt-*`（core/conntrack/conntrack-extra/ipopt/ipset）、`kmod-nf-nat6`、`ipip/ip6-tunnel/sit/gre/gre6/vxlan`、`kmod-wireguard`、`kmod-ipsec*`、`kmod-nft-xfrm`、`nftables-json`、`ds-lite/6in4/6rd/gre/xfrm/wireguard-tools`、`zx-sec-ctl`、`kmod-tls`、`mtd/ubi-utils/nand-utils`、`npu-qos`、`sqm-npu-policy`、`kmod-zte-direct-ge`、`kmod-zte-npu-pon`、`zte-pon-tools`，以及 `luci-app-zte-sqm/-pon/-fwslot`（依赖 `luci-mod-admin-full`） | ❌ 改源码才能动 |
+| **机型默认** | `ZTE_ONU_COMMON_PACKAGES`（`dnsmasq-full`、`ip-full`、`ip-bridge`、`mdio-tools`、`i2c-tools`、`kmod-usb-storage/-uas/-loop`、`openssh-sftp-server`、`luci-theme-bootstrap/-design`、`luci-i18n-zte-*-zh-cn` 等）+ 各机型的设备增量（G7615AV5 另带 MT7916 Wi-Fi 与 2.5G 交换机相关包，见下） | ✅ `-包名`（但 `-ubi-utils` 会让 `ZTE_SEPARATE_INITRAMFS` 变 n，initramfs 就没了） |
+| **可选项** | `packages` 输入 | ✅ |
+
+所以「默认空」= **不再默认塞 `luci-app-zte-iptv / fwupdate / luci-app-lxc / luci-app-prism`**；
+`luci-app-zte-pon`、`luci-app-zte-sqm` 这些是 `Config.in` 强制项，仍然在。
+
+想更小一点，可以把 `packages` 填成这一行（去掉主题/中文语言包/USB 存储/sftp）：
+
+```text
+-luci-theme-design,-luci-i18n-zte-pon-zh-cn,-luci-i18n-zte-sqm-zh-cn,-kmod-usb-storage,-kmod-usb-storage-uas,-kmod-loop,-i2c-tools,-openssh-sftp-server
+```
+
+> 精简的上限有限：nft/ipt 兼容、WireGuard/IPsec、NPU 数据面这些强制项已经占了大头。
+> 想让镜像明显变小，只能改 `Config.in`，那就不是“跟随上游”了。
+
+### G7615AV5 的 Wi-Fi / 2.5G 说明
+
+上游 `Device/zte_g7615av5` 现在默认带 `kmod-zte-zx279201`、`kmod-leds-zx279133-sr`、
+`kmod-zte-mt7916-mtwifi`、`zte-mtwifi-support`、`luci-app-zte-mtwifi`：
+MT7916 DBDC Wi-Fi 和 ZX279201A 2.5G 交换机默认就在镜像里（**真机可用性以实测为准，本文不做保证**）。
+如果你不想用私有 mtwifi，可以尝试 `-kmod-zte-mt7916-mtwifi,-zte-mtwifi-support,-luci-app-zte-mtwifi`，但可能影响默认网络配置。
+
+## 5. 这次到底装了什么：看这四个文件
+
+每次构建的 artifact 里（以及本地 `bin/targets/zte/zx279133/`）都有：
+
+| 文件 | 内容 | 可信度 |
+|---|---|---|
+| `packages-installed.txt` | 产物 `.manifest` 全文（`包名 - 版本`），**装进镜像的最终清单** | 最高 |
+| `packages-requested.txt` | 这次 `packages` 输入解析后的请求列表 | — |
+| `packages-missing.txt` | 请求了但 manifest 里没有的包；非空 → job 失败 | — |
+| `packages-not-removed.txt` | 请求 `-取消` 但仍存在的包（被强制 select） | — |
+| `packages-effective.txt` | `build.config` 里所有 `CONFIG_PACKAGE_*=y` | 中 |
+| `build.config` | 本次最终 `.config`（含 `CONFIG_DEFAULT_*`） | 中 |
+| `profiles.json` | 机型元数据的 `default_packages`（不含可选插件） | 参考 |
+
+命令行核对：
+
+```bash
+# 装了什么（最终真相）
+awk '{print $1}' packages-installed.txt | sort > /tmp/installed.txt
+# 我要的装了吗
+grep -E '^luci-app-zte-iptv$' /tmp/installed.txt
+# 我要求取消的还在吗
+grep -E '^(luci-theme-design|kmod-usb-storage)$' /tmp/installed.txt
+```
+
+构建里还有三道闸：
+
+1. `make defconfig` 后逐个检查请求的包是否 `CONFIG_PACKAGE_x=y`，没选中直接失败；
+2. 构建后逐个在 **manifest** 里查找，缺一个就 `ERROR: ... 在产物 manifest 里不存在`；
+3. `-取消` 的包如果仍被强制选中，只记进 `packages-not-removed.txt` 并打印告警（不失败）。
+
+第 2 道闸就是用来兜住历史上 `luci-app-lxc` 那种「配置显示 y、镜像里却没有」的情况。
+
+### 完整插件清单在源码里的位置
+
+| 想看什么 | 文件 / 目录 |
+|---|---|
+| 平台强制装、删不掉的包 | `target/linux/zte/image/Config.in`（`select PACKAGE_...`） |
+| 机型默认包（`ZTE_ONU_COMMON_PACKAGES` + `DEVICE_PACKAGES`） | `target/linux/zte/image/pon-onus.mk`、`target/linux/zte/image/boards/community/*.mk` |
+| 仓库自带的 ZTE 应用 | `package/zte/`、`package/utils/`、`package/fxfall/` |
+| 所有可选的 feed 包 | `package/feeds/luci/`、`package/feeds/packages/`、`package/feeds/routing/`、`package/feeds/telephony/` |
+| feed 固定在哪个提交 | `feeds.conf.default`（4 个 `^<commit>` pin） |
+
+本地想看「到底有哪些插件可加」，先在仓库根执行一次 feeds（只需一次）：
+
+```bash
+cd ZWRT
+./scripts/feeds update -a
+./scripts/feeds install -a
+
+# LuCI 应用全名单（写进 packages 时去掉 luci-app- 之外什么都不用改）
+./scripts/feeds list -r luci-app-
+# 按关键字搜（名字+描述）
+./scripts/feeds search iptv
+# 某个包在哪个 feed/目录、依赖什么
+cat package/feeds/luci/applications/luci-app-fwupdate/Makefile
+```
+
+图形化看依赖和能不能选（推荐）：`make menuconfig`，进去按 `/` 搜包名，会显示它被谁依赖、和哪个选项互斥。
+菜单里勾过的项会写进 `.config`，和 workflow 生成的是同一种东西。
+
+## 6. 按需加插件
+
+`packages` 里写包名，不要带 `CONFIG_PACKAGE_` 前缀：
+
+```text
+luci-app-zte-iptv,luci-app-fwupdate,fwupdate,luci-app-prism,luci-app-flowproxy
+```
+
+- `luci-app-prism` 在 `package/fxfall`，依赖 `kmod-npu-tun`、`nftables-json`，平台已强制选中，增量小；
+- `luci-app-fwupdate` + `fwupdate` 是仓库自带固件更新页；
+- `luci-app-lxc` 会拉整套 LXC（`lxc`、`lxc-attach`、`lxc-console`、`liblxc`、`rpcd-mod-lxc` 等），编译更慢、占盘更多，建议按需；
+- `dae`、`mcfast` 依赖 bpf-headers + clang/LLVM，第一次不建议加。
+
+中文界面按 LuCI 约定：`luci-i18n-<应用名去掉 luci-app- 前缀>-zh-cn`，且源码里要有 `po/zh_Hans`。
+
+第三方源：`extra_feeds` 填一行，例如
+
+```text
+src-git lucky https://github.com/gdy666/luci-app-lucky.git
+```
+
+再在 `packages` 填 `luci-app-lucky,luci-i18n-lucky-zh-cn`。
+第三方 feed 的代码会在构建时执行并进固件，只加你信任的源。
+
+想固定带上、不依赖输入框，就直接写进 `config/<机型>.config`：
+
+```conf
+CONFIG_PACKAGE_luci-app-fwupdate=y
+CONFIG_PACKAGE_fwupdate=y
+```
+
+### 建议加什么（按必要性）
+
+| 档位 | 包 | 说明 |
+|---|---|---|
+| **什么都不用填** | 平台强制 + 机型默认 | 已经是可用固件：LuCI、`dnsmasq-full`、`firewall4`、`dropbear`、`uhttpd`、PON 工具与 NPU/SQM 界面全在 |
+| **建议加（日常最实用）** | `luci-app-fwupdate,fwupdate` | 网页里检查/上传固件更新，体积小、依赖少，推荐每台都带 |
+| 建议加（G7615AV5） | `luci-app-prism` | NPU/SQM 调优界面；`nftables-json`、`ip-full` 平台已带，只多编一个 `kmod-npu-tun`，增量不大 |
+| 按需 | `luci-app-zte-iptv,luci-i18n-zte-iptv-zh-cn` | 真的看 IPTV / 组播才加 |
+| 按需 | `luci-app-lxc` | 想跑容器才加；512MB 内存 + 共享 UBI 偏紧，建议同时插 USB 盘 |
+| 不建议第一次就加 | `dae`、`mcfast`、第三方主题 | 依赖 bpf-headers + clang/LLVM，编译时间和内存占用都明显上升 |
+
+对应到三个机型都一样的写法（把这一行填进 `packages`）：
+
+```text
+luci-app-fwupdate,fwupdate,luci-app-prism
+```
+
+G7615AV5 想更小、且不需要 IPTV/中文语言包时：
+
+```text
+-luci-theme-design,-luci-i18n-zte-pon-zh-cn,-luci-i18n-zte-sqm-zh-cn,-kmod-usb-storage,-kmod-usb-storage-uas,-kmod-loop,-i2c-tools,-openssh-sftp-server
+```
+
+（`-` 开头是取消机型默认包；被 `Config.in` 强制 select 的取消不掉，会在 `packages-not-removed.txt` 里列出来。）
+
+### LXC 是什么 / 以前的坑
+
+LXC（Linux Containers）是共享宿主内核的系统级容器，能跑 Debian/Alpine 这类完整用户态，
+`luci-app-lxc` 是 LuCI 前端 + `lxc-create/start/attach` 工具。
+它需要内核 cgroups/namespaces/memcg 和 veth/macvlan，对应 config 里已经写好的
+`CONFIG_LXC_KERNEL_OPTIONS=y`、`CONFIG_LXC_NETWORKING=y`（没选 `luci-app-lxc` 时会被 defconfig 丢弃，无副作用）。
+
+历史坑：ZWRT 在 `package/utils/luci-app-lxc` 自带一份改过的版本，luci feed 里还有一份同名包。
+两份同名包同时在树里时 Kconfig 会**静默丢掉** `CONFIG_PACKAGE_luci-app-lxc`——镜像编得出来，但 LXC 没进去。
+核心现在固定执行 `./scripts/feeds uninstall luci-app-lxc` 并校验 feed 副本已删除；
+手工编译要照做，否则会再次复现。
+
+## 7. 构建流程（核心实际做什么）
+
+1. `actions/checkout@v4`；
+2. `jlumbroso/free-disk-space`（固定 commit，避免 `@main` 漂移）；
+3. 安装 OpenWrt 编译依赖；
+4. **预检（1 分钟内失败）**：`kernel_format` / `kernel_limit_kb` 合法性、`config/<机型>.config` 存在、
+   上游是否还有 `define Device/<设备>`；再递归解析 `$(Device/<父模板>)` 继承链算出实际
+   `KERNEL_SIZE`，与薄壳传入的 `kernel_limit_kb` 不一致就报错（上游改上限时立刻发现）；
+5. 缓存 `dl/`（key 含 `feeds.conf.default` 的 hash，feed pin 变了自动失效）和 `.ccache`；
+6. `cp feeds.conf.default feeds.conf` + 追加 `extra_feeds` → `feeds update/install -a`
+   → `feeds uninstall luci-app-lxc` + 校验；
+7. 复制 `config/<机型>.config` 为 `.config`，追加 `extra_config` 和 `packages`
+   （`-包名` → `CONFIG_PACKAGE_x=n`），`make defconfig`；
+8. 检查机型 profile 生效 + 请求的包是否被选中；
+9. `make download` → `make -j`（日志 `build.log`）；
+10. **参数化校验产物**（`kernel_format` 决定规则，见下）；
+11. **包清单盘点**（manifest → `packages-*.txt`）；
+12. 收集产物 → 上传 build log → 上传固件 → **包闸**（`packages-missing.txt` 非空则失败）。
+
+产物（artifact 名分别为 `immortalwrt-zte-g7615av5` / `immortalwrt-star-sg350h` / `immortalwrt-zte-f7005mv3`）：
+
+```text
+*_<device>-squashfs-sysupgrade.bin   # 主固件：tar（CONTROL + kernel + root）
+*_<device>-initramfs.itb             # FIT + initrd，可做 RAM 启动预演
+*.manifest / profiles.json / sha256sums / *.buildinfo
+build.config / packages-*.txt
+```
+
+### 两种 kernel 格式
+
+| `kernel_format` | tar 里的 `kernel` | 上限 | 机型 |
+|---|---|---|---|
+| `bare-fit` | 偏移 0 就是 FIT `d00dfeed` | 16384 KiB | G7615AV5、F7005MV3 |
+| `vendor-slot` | `99999999 44444444 55555555 aaaaaaaa` 槽头，FIT 在 `0x1E0`，`rootfs_size=0`，`fit_ofs=0x1E0` | 32256 KiB | SG350H |
+
+两者的 `root` 都必须是 squashfs（`hsqs`）；`CONTROL` 的 `BOARD=` 必须等于薄壳里的 `board`；
+还要求存在 `*initramfs.itb`（因为 config 里保留了 `CONFIG_TARGET_ROOTFS_INITRAMFS=y`）。
+
+## 8. 三机型速查
+
+| 项 | G7615AV5 | SG350H | F7005MV3 |
+|---|---|---|---|
+| 设备 symbol | `zte_g7615av5` | `star_sg350h` | `zte_f7005mv3` |
+| 设备定义位置 | `image/boards/community/zte_g7615av5.mk` | `image/pon-onus.mk` | `image/pon-onus.mk` |
+| 继承模板 | `zte-xgpon-onu-nand-ubi` | `zte-xgpon-onu-zxboot-ubi` | `zte-xgpon-onu-nand-ubi` |
+| kernel 格式 | `bare-fit` | `vendor-slot` | `bare-fit` |
+| kernel 上限 | 16384 KiB | 32256 KiB | 16384 KiB |
+| 写盘 | `kernel` `0x1700000` 16MiB + `ubi` `0x2700000` 217MiB | `kernel1` `0x2200000` 32MiB + shared UBI | `kernel` `0x700000` 16MiB + `ubi` `0x1700000` 233MiB |
+| 升级脚本 | `CI_KERNPART=none` + `nand_do_upgrade` | 同左（纯 FIT 槽） | `CI_KERNPART=kernel` + `CI_UBIPART=ubi` |
+| A/B 回落 | 无 | 无 | 无 |
+
+共同点：`u-boot`、`others`、`parameter tags` 等厂商区不动；`ubi` 会被重新格式化，
+原厂 Web/回落数据随之消失；都是**单程覆盖**。
+
+## 9. 刷机风险（与 workflow 无关的部分）
+
+这个仓库只保证「编出来的镜像格式正确、产物齐全」，不改变刷写风险：
+
+- 上电前先接 TTL，保留/演练 U-Boot 的 TFTP 恢复路径；
+- 确认 mtd 全备份可读（G7615AV5 的 `wlan` 里还有 192 KiB JFFS2 的 MT7916 caldata，丢了 Wi-Fi 校准就没了）；
+- `initramfs.itb` 只是**不写 flash 的 RAM 预演**，取决于原厂 zxboot 是否开放命令，不能替代备份；
+- U-Boot 环境/坏块表坏了就只剩编程器（SPI-NAND）这一条路。
+
+**没接 TTL、没核对备份、没准备恢复镜像时，不要直接 `sysupgrade`。**
+
+## 10. 长期跟随上游
+
+- 逻辑只有一份：上游改镜像格式、改校验点，只改 `build-zte-onu.yml`；
+- 硬件常量只在薄壳：改机型/上限/格式只动那个十几行文件；
+- 预检会在机型被改名/搬走、`KERNEL_SIZE` 变化时第一时间失败；
+- feeds 从仓库 `feeds.conf.default` 读，pin 变了 `dl` 缓存自动换 key，不用手改；
+- 上游 `.github/workflows/zwrt-ci-gate.yml` 只在触及 `target/linux/zte/**` 等路径时跑，我们的文件不会触发它。
+
+## 11. 常见失败
+
+| 现象 | 处理 |
+|---|---|
+| `kernel_format 只能是 bare-fit 或 vendor-slot` | 检查薄壳 `with:` 块 |
+| `配置文件不存在: config/xxx.config` | 该机型 config 没提交 |
+| `upstream 里找不到 define Device/xxx` | 上游改名/搬走了设备定义，核对 `target/linux/zte/image` |
+| `KERNEL_SIZE 改变了：上游 Nk，workflow 传入 Mk` | 改薄壳的 `kernel_limit_kb` |
+| `profile 未生效` | 仓库没同步到含该机型的 master，`Sync fork` |
+| `请求的包未被选中` | 包名错、feed 缺，或与仓库自带包重名（如 `luci-app-lxc`） |
+| `kernel 超过分区上限` / `kernel 不是裸 FIT` / `槽头 rootfs_size != 0` | 设备模板或 config 被改，立刻停下 |
+| `在产物 manifest 里不存在` | 构建成功但没装进去（同名包冲突 / 被 defconfig 丢弃），看 `packages-missing.txt` |
+| OOM / 超时 | `make_jobs` 设 2 或 3，减少插件，或用 self-hosted runner |
+
+## 12. 历史审核记录（2026-12-01，run 46676727445）
+
+`immortalwrt-zte-g7615av5.zip`（当时默认 5 个插件版本）核对结果，留作回归基线：
+
+| 项目 | 结果 |
+|---|---|
+| `sha256sums` | 包内 7 个文件全部 OK（`rootfs.cpio.gz` 在 checksums 里但未被 workflow 收集，已补 `*.cpio.gz`） |
+| sysupgrade.bin | 15,339,799 字节，`CONTROL=BOARD=zte_g7615av5`，成员 `CONTROL/kernel/root` 齐全 |
+| `kernel` | 7,256,144 字节（< 16MiB），magic `d00dfeed`（裸 FIT）✅ |
+| `root` | 8,070,144 字节，magic `hsqs` ✅ |
+| `initramfs.itb` | 14,772,528 字节，magic `d00dfeed` ✅ |
+| `.manifest` | 250 行；`fwupdate`、`luci-app-fwupdate`、`luci-app-zte-iptv`、`luci-app-prism`、`luci-app-zte-pon`、`luci-app-zte-sqm` 均在 |
+| `luci-app-lxc` | ❌ 缺失（无任何 `lxc-*` 符号），根因是同名包冲突，已由 `feeds uninstall` + manifest 闸修复 |
+
+SG350H 真实产物（1.4.0 测试版）：`kernel` 7,284,816 字节（槽头 + `0x1E0` 处 FIT、`rootfs_size=0`），
+`root` 20,669,440 字节（`hsqs`），`CONTROL=star_sg350h`，作为 `vendor-slot` 基线。
