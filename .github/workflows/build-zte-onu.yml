@@ -573,8 +573,10 @@ jobs:
             esac
           done
 
-          # 校验和（排除生成中的 SHA256SUMS 自身）
-          ( cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS )
+          # 校验和。排除生成中的 SHA256SUMS 自身，以及构建自带的 sha256sums
+          # （后者记录的是改名前 / bin/targets 下的文件名，对发布资产已无意义；
+          #   且 Release 资产名不区分大小写，会和 SHA256SUMS 撞名导致 HTTP 422）。
+          ( cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS ! -name sha256sums -exec sha256sum {} + | sort -k2 > SHA256SUMS )
           ls -lh out
 
       - name: Upload build log
@@ -635,7 +637,9 @@ jobs:
 
           # GitHub 拒绝 0 字节资产（HTTP 400 Bad Content-Length）。
           # packages-missing.txt 在“全部包都在”时本来就是空文件，直接过滤掉。
-          mapfile -t ASSETS < <(find out -maxdepth 1 -type f -size +0c | sort)
+          # 同时排除构建自带的 sha256sums：它和 SHA256SUMS 只差大小写，
+          # GitHub Release 资产名不区分大小写，会报 HTTP 422 already exists。
+          mapfile -t ASSETS < <(find out -maxdepth 1 -type f -size +0c ! -name sha256sums | sort)
           if [ "${#ASSETS[@]}" -eq 0 ]; then
             echo "ERROR: out/ 里没有可发布的非空文件"
             exit 1
