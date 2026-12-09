@@ -240,6 +240,7 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 int zte_load_factory_info(struct zte_factory_info *out, bool force_refresh);
 int zte_find_mtd_dev(const char *part_name, char *dev_out, size_t dev_sz,
 		     char *idx_out, size_t idx_sz);
+bool zte_mtd_has_jffs2(const char *mtd_dev);
 
 enum zte_enh_row_mode {
 	ZTE_ENH_ROW_ZTE17		= 0, /* 17B OLT row + AES-CMAC-128 (ITU 16B auto-fallback) */
@@ -292,12 +293,17 @@ struct zte_uci_cfg {
 	uint8_t omcc_ver;
 	bool omcc_ver_explicit;
 	int i2c_bus; /* -1 = auto-detect */
+	double ddm_tx_offset_db;
+	double ddm_rx_offset_db;
+	bool ddm_tx_offset_explicit;
+	bool ddm_rx_offset_explicit;
 	bool enh_sec_enable;
 	enum zte_enh_row_mode enh_row_mode;
 	enum zte_enh_psk_src enh_psk_src;
 	uint8_t enh_custom_psk[16];
 	bool enh_psk_invalid;
 	char oam_profile[16];
+	char epon_auth_mode[16];
 	uint8_t ctc_oui[3];
 	uint8_t ge_ports;
 };
@@ -507,6 +513,7 @@ struct zte_pond_ctx {
 	uint64_t oam_remote_stable_ms;
 	uint64_t oam_last_rx_ms;
 	uint64_t next_oam_keepalive_ms;
+	uint64_t epon_o5_since_ms;
 	bool last_epon_cnt_valid;
 	uint32_t last_epon_reg_ack;
 	uint32_t last_epon_dereg_cnt;

@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@
 #ifdef __linux__
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
+#include <mtd/mtd-user.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/sysmacros.h>
@@ -864,6 +866,161 @@ int zte_find_mtd_dev(const char *part_name, char *dev_out, size_t dev_sz,
 	return -ENOENT;
 }
 
+static uint32_t jffs2_hdr_crc32(const uint8_t *buf, size_t len)
+{
+	uint32_t crc = 0;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		int bit;
+
+		crc ^= (uint32_t)buf[i];
+		for (bit = 0; bit < 8; bit++) {
+			if (crc & 1U)
+				crc = (crc >> 1) ^ 0xedb88320U;
+			else
+				crc >>= 1;
+		}
+	}
+	return crc;
+}
+
+static bool jffs2_hdr_is_valid(const uint8_t hdr[12], uint32_t max_totlen)
+{
+	uint16_t magic = (uint16_t)hdr[0] | ((uint16_t)hdr[1] << 8);
+	uint16_t nodetype = (uint16_t)hdr[2] | ((uint16_t)hdr[3] << 8);
+	uint32_t totlen = (uint32_t)hdr[4] |
+			  ((uint32_t)hdr[5] << 8) |
+			  ((uint32_t)hdr[6] << 16) |
+			  ((uint32_t)hdr[7] << 24);
+	uint32_t hdr_crc = (uint32_t)hdr[8] |
+			   ((uint32_t)hdr[9] << 8) |
+			   ((uint32_t)hdr[10] << 16) |
+			   ((uint32_t)hdr[11] << 24);
+
+	if (magic != 0x1985U)
+		return false;
+	if ((nodetype & 0x0fffU) == 0U || nodetype == 0xffffU)
+		return false;
+	if (totlen < 12U || totlen > max_totlen)
+		return false;
+	return jffs2_hdr_crc32(hdr, 8U) == hdr_crc;
+}
+
+static bool pread_exact(int fd, uint8_t *buf, size_t len, uint64_t ofs)
+{
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t r = pread(fd, buf + done, len - done,
+				  (off_t)(ofs + done));
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			return false;
+		}
+		if (r == 0)
+			return false;
+		done += (size_t)r;
+	}
+	return true;
+}
+
+static bool buf_is_all_ff(const uint8_t *buf, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		if (buf[i] != 0xffU)
+			return false;
+	}
+	return true;
+}
+
+bool zte_mtd_has_jffs2(const char *mtd_dev)
+{
+	int fd;
+	uint64_t part_size = 0;
+	uint32_t erasesize = 128U * 1024U;
+	uint32_t writesize = 2048U;
+#ifdef __linux__
+	bool is_mtd = false;
+#endif
+	uint64_t eb;
+
+	if (!mtd_dev || !*mtd_dev)
+		return false;
+
+	fd = open(mtd_dev, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+
+#ifdef __linux__
+	{
+		struct mtd_info_user mi;
+
+		memset(&mi, 0, sizeof(mi));
+		if (ioctl(fd, MEMGETINFO, &mi) == 0 &&
+		    mi.size > 0U && mi.erasesize >= 4096U) {
+			is_mtd = true;
+			part_size = (uint64_t)mi.size;
+			erasesize = (uint32_t)mi.erasesize;
+			if (mi.writesize >= 16U && mi.writesize <= erasesize)
+				writesize = (uint32_t)mi.writesize;
+		}
+	}
+#endif
+	if (part_size == 0U) {
+		struct stat st;
+
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+			part_size = (uint64_t)st.st_size;
+	}
+
+	if (part_size < 12U || erasesize < 4096U ||
+	    erasesize > 4U * 1024U * 1024U) {
+		close(fd);
+		return false;
+	}
+	if (part_size > 32ULL * 1024ULL * 1024ULL)
+		part_size = 32ULL * 1024ULL * 1024ULL;
+
+	for (eb = 0; eb + 12ULL <= part_size; eb += erasesize) {
+		uint8_t hdr[12];
+
+#ifdef __linux__
+		if (is_mtd) {
+			loff_t bad_ofs = (loff_t)eb;
+
+			if (ioctl(fd, MEMGETBADBLOCK, &bad_ofs) > 0)
+				continue;
+		}
+#endif
+		if (!pread_exact(fd, hdr, sizeof(hdr), eb))
+			continue;
+		if (jffs2_hdr_is_valid(hdr, erasesize)) {
+			close(fd);
+			return true;
+		}
+		/*
+		 * For program-once NAND (inline cleanmarker in page 0) or a
+		 * corrupted page 0, also probe page 1 of a non-erased block.
+		 */
+		if (!buf_is_all_ff(hdr, sizeof(hdr)) &&
+		    writesize >= 12U &&
+		    writesize + 12U <= erasesize &&
+		    eb + writesize + 12ULL <= part_size &&
+		    pread_exact(fd, hdr, sizeof(hdr), eb + writesize) &&
+		    jffs2_hdr_is_valid(hdr, erasesize)) {
+			close(fd);
+			return true;
+		}
+	}
+
+	close(fd);
+	return false;
+}
+
 static bool tagh_valid_hdr(const uint8_t *b, size_t pos, size_t n)
 {
 	uint16_t t, l, m;
@@ -936,8 +1093,6 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 {
 	static const uint8_t magic[8] = { 'T', 'A', 'G', 'H', '0', '2', '0', '1' };
 	ssize_t pos = -1;
-	char gpon_pw[24] = { 0 };
-	char sky_gpon_pw[24] = { 0 };
 	char raw_2180[36] = { 0 };
 	char raw_2181[36] = { 0 };
 	char raw_2182[36] = { 0 };
@@ -1019,8 +1174,7 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 					sizeof(out->vssn), false);
 			break;
 		case 2178:
-			tagh_copy_ascii(val, vlen, sky_gpon_pw,
-					sizeof(sky_gpon_pw), false);
+			/* GPONPWD (GPON PLOAM password; distinct from 2181 PONPASSWD). */
 			break;
 		case 2179:
 			tagh_copy_ascii(val, vlen, out->regid,
@@ -1048,30 +1202,31 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		snprintf(out->mac, sizeof(out->mac), "%s", alt_mac);
 
 	/*
-	 * Reconcile OEM TAGH0201 vendor sub-schemas (verified from sismac/setmac):
-	 *  - Skyworth ("SKYW"): 2178=GPONPWD, 2180=PONLOID, 2181=PONPASSWD,
-	 *    2182=EPONSN (8-hex VSSN), 2183=MODELID.
-	 *  - ZTE ("ZTEG" / generic): 2180=GPONPWD, 2181=LOID, 2182=LOID_PASSWD,
-	 *    2183=FirstUseDate (CMCC) or PSK (CT) — never model.
+	 * Reconcile OEM TAGH0201 TLV schema (verified from ZTE g7615-ct /
+	 * f7005mv3 setmac and Skyworth sismac @ 0x4224):
+	 *  - Common (ZTE "ZTEG" & Skyworth "SKYW"):
+	 *      2176=VENDORID, 2177=GPONSN (8-hex VSSN), 2178=GPONPWD,
+	 *      2179=REG_ID, 2180=PONLOID, 2181=PONPASSWD,
+	 *      2182=EPONSN (fallback 8-hex VSSN / 12-char SN).
+	 *  - Tag 2183 is vendor-specific: MODELID on Skyworth ("SKYW"),
+	 *    but FirstUseDate (CMCC) or PSK (CT) on ZTE — never model.
 	 */
-	if (strncasecmp(out->vendor_id, "SKYW", 4U) == 0 ||
-	    strncasecmp(out->sn, "SKYW", 4U) == 0) {
-		snprintf(gpon_pw, sizeof(gpon_pw), "%s", sky_gpon_pw);
-		snprintf(out->loid, sizeof(out->loid), "%s", raw_2180);
-		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%s", raw_2181);
-		if (!out->vssn[0] && raw_2182[0])
-			snprintf(out->vssn, sizeof(out->vssn), "%s", raw_2182);
-		if (!out->model[0] && raw_2183[0])
-			snprintf(out->model, sizeof(out->model), "%s", raw_2183);
-	} else {
-		snprintf(gpon_pw, sizeof(gpon_pw), "%.*s",
-			 (int)(sizeof(gpon_pw) - 1), raw_2180);
-		snprintf(out->loid, sizeof(out->loid), "%.*s",
-			 (int)(sizeof(out->loid) - 1), raw_2181);
-		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%.*s",
-			 (int)(sizeof(out->loid_passwd) - 1), raw_2182);
-	}
-	zte_secure_zero(sky_gpon_pw, sizeof(sky_gpon_pw));
+	snprintf(out->loid, sizeof(out->loid), "%.*s",
+		 (int)(sizeof(out->loid) - 1), raw_2180);
+	snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%.*s",
+		 (int)(sizeof(out->loid_passwd) - 1), raw_2181);
+	if (!out->vssn[0] && strlen(raw_2182) == 8U)
+		snprintf(out->vssn, sizeof(out->vssn), "%.*s",
+			 (int)(sizeof(out->vssn) - 1), raw_2182);
+	else if (!out->sn[0] && is_valid_gpon_sn12(raw_2182))
+		snprintf(out->sn, sizeof(out->sn), "%.*s",
+			 (int)(sizeof(out->sn) - 1), raw_2182);
+	if ((strncasecmp(out->vendor_id, "SKYW", 4U) == 0 ||
+	     strncasecmp(out->sn, "SKYW", 4U) == 0) &&
+	    !out->model[0] && raw_2183[0])
+		snprintf(out->model, sizeof(out->model), "%.*s",
+			 (int)(sizeof(out->model) - 1), raw_2183);
+
 	zte_secure_zero(raw_2180, sizeof(raw_2180));
 	zte_secure_zero(raw_2181, sizeof(raw_2181));
 	zte_secure_zero(raw_2182, sizeof(raw_2182));
@@ -1091,10 +1246,8 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 	else if (!out->sn[0] && out->vendor_id[0] && out->vssn[0])
 		snprintf(out->sn, sizeof(out->sn), "%.4s%.15s",
 			 out->vendor_id, out->vssn);
-	if (!out->sn[0] && !out->mac[0]) {
-		zte_secure_zero(gpon_pw, sizeof(gpon_pw));
+	if (!out->sn[0] && !out->mac[0])
 		return -ENODATA;
-	}
 
 	/*
 	 * On boards like F7005MV3, tag 512 holds the real 12-char PON SN
@@ -1107,14 +1260,6 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		snprintf(out->vssn, sizeof(out->vssn), "%.8s", out->sn + 4);
 	}
 
-	if (!out->loid[0] && out->vssn[0] &&
-	    strcasecmp(out->loid_passwd, out->vssn) == 0)
-		zte_secure_zero(out->loid_passwd, sizeof(out->loid_passwd));
-
-	if (out->loid[0] && !out->loid_passwd[0] && gpon_pw[0])
-		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%s", gpon_pw);
-
-	zte_secure_zero(gpon_pw, sizeof(gpon_pw));
 	out->valid = true;
 	return 0;
 }
@@ -1321,7 +1466,13 @@ int zte_load_factory_info(struct zte_factory_info *out, bool force_refresh)
 		bool any_part = false;
 		size_t pi;
 
-		for (pi = 0; pi < sizeof(part_names) / sizeof(part_names[0]); pi++) {
+		if (access("/tagparam/paramtag", R_OK) == 0) {
+			ret = parse_paramtag_file("/tagparam/paramtag", out);
+			if (ret == 0)
+				snprintf(out->param_part, sizeof(out->param_part), "tagparam");
+		}
+
+		for (pi = 0; ret != 0 && pi < sizeof(part_names) / sizeof(part_names[0]); pi++) {
 			if (zte_find_mtd_dev(part_names[pi], dev_path,
 					     sizeof(dev_path), idx_name,
 					     sizeof(idx_name)) != 0)
@@ -1330,14 +1481,18 @@ int zte_load_factory_info(struct zte_factory_info *out, bool force_refresh)
 			if (!any_part) {
 				any_part = true;
 				snprintf(first_idx, sizeof(first_idx), "%s", idx_name);
-				if (access("/tagparam/paramtag", R_OK) == 0)
-					ret = parse_paramtag_file("/tagparam/paramtag", out);
 			}
 
 #ifdef __linux__
-			/* PON ONUs store (/tagparam)/paramtag inside a read-only JFFS2 partition. */
+			/*
+			 * PON ONUs store (/tagparam)/paramtag inside a read-only JFFS2 partition.
+			 * Pre-probe for a valid JFFS2 node header before mount() so non-JFFS2
+			 * contents (e.g. a mismatched/overwritten partition) never trigger
+			 * kernel jffs2_scan_eraseblock() errors.
+			 */
 			if (ret != 0 && strncmp(idx_name, "mtd", 3) == 0 &&
-			    isdigit((unsigned char)idx_name[3])) {
+			    isdigit((unsigned char)idx_name[3]) &&
+			    zte_mtd_has_jffs2(dev_path)) {
 				int idx_num = atoi(idx_name + 3);
 				char blk_dev[64], mtd_src[64], mnt_dir[64], fpath[128];
 				struct stat sb;
@@ -1350,9 +1505,11 @@ int zte_load_factory_info(struct zte_factory_info *out, bool force_refresh)
 				snprintf(mtd_src, sizeof(mtd_src), "mtd:%s", part_names[pi]);
 				snprintf(mnt_dir, sizeof(mnt_dir), "/tmp/zte-paramtag-%d", (int)getpid());
 				if (mkdir(mnt_dir, 0700) == 0) {
-					if (mount(blk_dev, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0 ||
-					    mount(mtd_src, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0 ||
-					    mount(idx_name, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0) {
+					if (mount(mtd_src, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0 ||
+					    (errno != EIO &&
+					     mount(blk_dev, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0) ||
+					    (errno != EIO &&
+					     mount(idx_name, mnt_dir, "jffs2", MS_RDONLY, NULL) == 0)) {
 						mounted = true;
 					}
 					if (mounted) {
@@ -1376,7 +1533,7 @@ int zte_load_factory_info(struct zte_factory_info *out, bool force_refresh)
 			}
 		}
 
-		if (!any_part) {
+		if (ret != 0 && !any_part) {
 			snprintf(out->param_part, sizeof(out->param_part), "missing");
 			read_sysinfo_model(out->model, sizeof(out->model));
 			read_fallback_hw_ver(out);
@@ -1797,6 +1954,26 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 
 		if (endp && *endp == '\0' && b >= 0 && b <= 15)
 			cfg->i2c_bus = (int)b;
+	} else if (!strcmp(key, "ddm_tx_offset") && *val &&
+		   (!only_if_empty || !cfg->ddm_tx_offset_explicit)) {
+		char *endp = NULL;
+		double d = strtod(val, &endp);
+
+		if (endp && endp != val && *endp == '\0' && isfinite(d) &&
+		    d >= -20.0 && d <= 20.0) {
+			cfg->ddm_tx_offset_db = fabs(d) < 1e-6 ? 0.0 : d;
+			cfg->ddm_tx_offset_explicit = true;
+		}
+	} else if (!strcmp(key, "ddm_rx_offset") && *val &&
+		   (!only_if_empty || !cfg->ddm_rx_offset_explicit)) {
+		char *endp = NULL;
+		double d = strtod(val, &endp);
+
+		if (endp && endp != val && *endp == '\0' && isfinite(d) &&
+		    d >= -20.0 && d <= 20.0) {
+			cfg->ddm_rx_offset_db = fabs(d) < 1e-6 ? 0.0 : d;
+			cfg->ddm_rx_offset_explicit = true;
+		}
 	} else if (!strcmp(key, "operator_id") && *val) {
 		snprintf(cfg->operator_id, sizeof(cfg->operator_id), "%s", val);
 	} else if (!strcmp(key, "omcc_version") && *val &&
@@ -1821,6 +1998,14 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 	} else if ((!strcmp(key, "oam_operator") || !strcmp(key, "operator") ||
 		    !strcmp(key, "profile") || !strcmp(key, "oam_profile")) && *val) {
 		snprintf(cfg->oam_profile, sizeof(cfg->oam_profile), "%s", val);
+	} else if ((!strcmp(key, "epon_auth_mode") || !strcmp(key, "auth_mode")) && *val) {
+		if (!strcasecmp(val, "mac") || !strcasecmp(val, "mac_only") ||
+		    !strcasecmp(val, "mac-only") || !strcasecmp(val, "none"))
+			snprintf(cfg->epon_auth_mode, sizeof(cfg->epon_auth_mode), "mac");
+		else if (!strcasecmp(val, "loid"))
+			snprintf(cfg->epon_auth_mode, sizeof(cfg->epon_auth_mode), "loid");
+		else
+			snprintf(cfg->epon_auth_mode, sizeof(cfg->epon_auth_mode), "auto");
 	} else if (!strcmp(key, "ctc_oui") && *val) {
 		zte_hex_to_bytes(val, cfg->ctc_oui, 3);
 	} else if (!strcmp(key, "ge_ports") && *val) {
@@ -2151,6 +2336,7 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 	else
 		snprintf(out->netdev, sizeof(out->netdev), "pon");
 	snprintf(out->oam_profile, sizeof(out->oam_profile), "ctc");
+	snprintf(out->epon_auth_mode, sizeof(out->epon_auth_mode), "auto");
 	snprintf(out->operator_id, sizeof(out->operator_id), "CTC");
 	snprintf(out->sw_ver_a, sizeof(out->sw_ver_a), "V6.0.10P1N1");
 	snprintf(out->sw_ver_b, sizeof(out->sw_ver_b), "V6.0.10P1N1");
