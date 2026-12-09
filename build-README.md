@@ -74,6 +74,29 @@ Actions → 选机型（Build ImmortalWrt (ZTE G7615AV5) / (STAR SG350H) / (ZTE 
 
 机型是写死的 Kconfig symbol，没有“下拉选择机型”，所以不存在“选错机型还按错的规则放行”。
 
+### 3.1 产物命名与 Release（自动发布）
+
+构建成功、且 `Package gate` 通过后，workflow 会自动：
+
+1. 给可刷机镜像加上版本标识，格式为
+   `<原名>-<版本号>-<源码短SHA>-<UTC时间戳>-<类型>`，例如
+   `immortalwrt-zte-zx279133-zte_f7005mv3-25.12-SNAPSHOT-a8107b55-20261209-071530-squashfs-sysupgrade.bin`；
+2. 生成 `SHA256SUMS`；
+3. 以 `<机型>-<版本号>-<短SHA>-<时间戳>` 为 tag 创建 GitHub Release，把 `out/*` 作为**公开资产**上传；
+4. 同时保留 Actions artifact（30 天）作为备份。
+
+Release 资产公开可下、无需登录，建议用多线程（否则单连接常被 Azure 限到几十 KB/s）：
+
+```bash
+aria2c -x16 -s16 -k1M \
+  -o f7005mv3.bin \
+  "https://github.com/<你>/ZWRT/releases/download/<tag>/<资产名>"
+```
+
+> - 版本号取自 `include/version.mk` 的默认 release 号（当前 `25.12-SNAPSHOT`），取不到则兜底同值。
+> - 发布需要 `contents: write`：核心 `build-zte-onu.yml` 与三个薄壳都已声明；若 fork 的 Actions 被组织策略限制写权限，会在 `Publish release` 步报错。
+> - 每次构建都会新建 release/tag，旧的可在网页删除；若不想累积，可改成“每机型一个滚动 release + `gh release upload --clobber`”。
+
 ## 4. 默认装了什么（三层来源）
 
 镜像里的包只有三个来源，只有后两层能操作：

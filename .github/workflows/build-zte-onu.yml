@@ -64,7 +64,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -108,6 +108,48 @@ jobs:
           nproc
           free -h
           uname -a
+
+      # 生成可辨识的构建标识，供 Release 标签、固件文件名、Release 说明使用：
+      #   BUILD_ID = <版本号>-<源码短SHA>-<UTC时间戳>
+      # 版本号优先取 include/version.mk 里的默认 release 号，取不到兜底 25.12-SNAPSHOT。
+      - name: Stamp build identity
+        id: stamp
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          FWVER="$(grep -oE 'releases/[0-9]+\.[0-9]+-SNAPSHOT' include/version.mk 2>/dev/null | head -1 | cut -d/ -f2 || true)"
+          [ -n "${FWVER}" ] || FWVER="25.12-SNAPSHOT"
+
+          SRC_SHA="$(git rev-parse --short=8 HEAD)"
+          FULL_SHA="$(git rev-parse HEAD)"
+          BUILD_TS="$(date -u +%Y%m%d-%H%M%S)"
+          BUILD_ID="${FWVER}-${SRC_SHA}-${BUILD_TS}"
+          REL_TAG="${DEVICE}-${BUILD_ID}"
+
+          {
+            echo "FWVER=${FWVER}"
+            echo "SRC_SHA=${SRC_SHA}"
+            echo "FULL_SHA=${FULL_SHA}"
+            echo "BUILD_TS=${BUILD_TS}"
+            echo "BUILD_ID=${BUILD_ID}"
+            echo "REL_TAG=${REL_TAG}"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "build_id=${BUILD_ID}"
+            echo "rel_tag=${REL_TAG}"
+            echo "fwver=${FWVER}"
+            echo "full_sha=${FULL_SHA}"
+            echo "build_ts=${BUILD_TS}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "== build identity =="
+          echo "FWVER    = ${FWVER}"
+          echo "SRC_SHA  = ${SRC_SHA}"
+          echo "BUILD_TS = ${BUILD_TS}"
+          echo "BUILD_ID = ${BUILD_ID}"
+          echo "REL_TAG  = ${REL_TAG}"
 
       - name: Install build dependencies
         shell: bash
@@ -507,6 +549,8 @@ jobs:
 
       - name: Collect firmware
         if: success()
+        env:
+          BUILD_ID: ${{ steps.stamp.outputs.build_id }}
         run: |
           set -euo pipefail
           mkdir -p out
@@ -516,6 +560,21 @@ jobs:
                -o -name "profiles.json" -o -name "sha256sums" \) \
             -exec cp -v {} out/ \;
           cp -v .config out/build.config
+
+          # 给可直接刷机的镜像加上版本标识（版本号-源码短SHA-UTC时间戳）。
+          # 只改 out/ 里的副本，bin/targets 下的原名保持不变（Verify 步骤已先跑完）。
+          for f in out/*; do
+            b="$(basename "$f")"
+            case "$b" in
+              *-squashfs-sysupgrade.bin)
+                mv "$f" "out/${b%-squashfs-sysupgrade.bin}-${BUILD_ID}-squashfs-sysupgrade.bin" ;;
+              *-initramfs.itb)
+                mv "$f" "out/${b%-initramfs.itb}-${BUILD_ID}-initramfs.itb" ;;
+            esac
+          done
+
+          # 校验和（排除生成中的 SHA256SUMS 自身）
+          ( cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS )
           ls -lh out
 
       - name: Upload build log
@@ -531,7 +590,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.artifact_name }}
+          name: ${{ inputs.artifact_name }}-${{ steps.stamp.outputs.build_id }}
           path: out/*
           if-no-files-found: error
           retention-days: 30
@@ -547,3 +606,37 @@ jobs:
             exit 1
           fi
           echo "OK: 请求的包都已在产物 manifest 中"
+
+      # 构建成功且 Package gate 通过后，把带版本标识的固件发到 Release。
+      # 资产为公开下载，可直接 aria2c -x16 拉取，不受 Actions artifact 的限速/登录影响。
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ steps.stamp.outputs.rel_tag }}
+        run: |
+          set -euo pipefail
+          NOTES="$(mktemp)"
+          {
+            echo "设备: \`${DEVICE}\`"
+            echo
+            echo "- 版本: \`${FWVER}\`"
+            echo "- 源码: \`${FULL_SHA}\`"
+            echo "- 构建时间 (UTC): \`${BUILD_TS}\`"
+            echo "- Build ID: \`${BUILD_ID}\`"
+            echo "- Actions: [#${{ github.run_number }}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+            echo
+            echo "请求插件:"
+            echo
+            echo '```'
+            sort out/packages-requested.txt 2>/dev/null || true
+            echo '```'
+          } > "$NOTES"
+
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            gh release delete "$REL_TAG" -y
+          fi
+          gh release create "$REL_TAG" out/* \
+            --title "$REL_TAG" \
+            --notes-file "$NOTES"
+          echo "Published: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${REL_TAG}"

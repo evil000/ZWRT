@@ -35,7 +35,7 @@ jobs:
   build:
     uses: ./.github/workflows/build-zte-onu.yml
     permissions:
-      contents: read
+      contents: write
     with:
       device: "zte_g7615av5"
       config_file: "config/g7615av5.config"

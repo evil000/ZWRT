@@ -35,7 +35,7 @@ jobs:
   build:
     uses: ./.github/workflows/build-zte-onu.yml
     permissions:
-      contents: read
+      contents: write
     with:
       device: "star_sg350h"
       config_file: "config/sg350h.config"

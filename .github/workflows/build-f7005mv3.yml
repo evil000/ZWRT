@@ -35,7 +35,7 @@ jobs:
   build:
     uses: ./.github/workflows/build-zte-onu.yml
     permissions:
-      contents: read
+      contents: write
     with:
       device: "zte_f7005mv3"
       config_file: "config/f7005mv3.config"
