@@ -633,10 +633,20 @@ jobs:
             echo '```'
           } > "$NOTES"
 
+          # GitHub 拒绝 0 字节资产（HTTP 400 Bad Content-Length）。
+          # packages-missing.txt 在“全部包都在”时本来就是空文件，直接过滤掉。
+          mapfile -t ASSETS < <(find out -maxdepth 1 -type f -size +0c | sort)
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "ERROR: out/ 里没有可发布的非空文件"
+            exit 1
+          fi
+          echo "将发布以下资产:"
+          printf '  %s\n' "${ASSETS[@]}"
+
           if gh release view "$REL_TAG" >/dev/null 2>&1; then
             gh release delete "$REL_TAG" -y
           fi
-          gh release create "$REL_TAG" out/* \
+          gh release create "$REL_TAG" "${ASSETS[@]}" \
             --title "$REL_TAG" \
             --notes-file "$NOTES"
           echo "Published: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${REL_TAG}"
