@@ -1,0 +1,50 @@
+---
+# 薄壳：只声明这个机型与硬件相关的常量，构建逻辑全在 build-zte-onu.yml。
+# STAR SG350H —— ZX279133 XG-PON ONU（zxboot kernel1 纯 FIT 槽 32256k + 共享 UBI）
+name: Build ImmortalWrt (STAR SG350H)
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "额外插件，逗号分隔；前缀 - 表示取消（例如 -luci-app-zte-iptv）"
+        required: false
+        default: ""
+        type: string
+      extra_feeds:
+        description: "额外 feed，单行；多条用分号分隔（例如 src-git lucky https://github.com/gdy666/luci-app-lucky.git）"
+        required: false
+        default: ""
+        type: string
+      make_jobs:
+        description: "并行编译数；4 vCPU 建议 2 或 3，留空自动"
+        required: false
+        default: ""
+        type: string
+      extra_config:
+        description: "追加到 .config 的配置行（分号分隔多条）"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: immortalwrt-sg350h-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-zte-onu.yml
+    permissions:
+      contents: write
+    with:
+      device: "star_sg350h"
+      config_file: "config/sg350h.config"
+      board: "star_sg350h"
+      kernel_format: "vendor-slot"
+      kernel_limit_kb: "32256"
+      cache_key: "sg350h"
+      artifact_name: "immortalwrt-star-sg350h"
+      packages: ${{ inputs.packages }}
+      extra_feeds: ${{ inputs.extra_feeds }}
+      make_jobs: ${{ inputs.make_jobs }}
+      extra_config: ${{ inputs.extra_config }}
