@@ -2,6 +2,10 @@
 
 这是给 `evil000/ZWRT` fork 用的一套文件。**不要推到上游 `fxfall/ZWRT`**，只放进自己的 fork。
 
+> **当前落在 `next` 分支（fork 默认分支已切到 `next`）。**
+> 上游 `fxfall/ZWRT` 自 2026-12 起把默认分支改为 `next`（ZWRT Next v3.0），`master` 转为旧版稳定分支。
+> 本套文件的叠加与同步方式见 [第 13 节](#13-从-master-迁到-next2026-12)。
+
 结构是「一个复用核心 + 三个机型薄壳」：构建逻辑只在 `build-zte-onu.yml` 里写一次，
 每个机型一个十几行的薄壳，只声明自己与硬件相关的常量（设备 symbol、kernel 格式、kernel 上限、板名）。
 上游改镜像格式或加校验点时，只改核心一处，三个机型同时生效。
@@ -47,13 +51,15 @@ git add build-README.md \
         .github/workflows/build-f7005mv3.yml \
         config/g7615av5.config config/sg350h.config config/f7005mv3.config
 git commit -m "ci: reusable ZTE ONU build core + g7615av5/sg350h/f7005mv3"
-git push origin master
+git push origin next
 ```
 
 注意：
 
 - 推的是 `origin`（`evil000/ZWRT`），不是 `upstream`（`fxfall/ZWRT`）；
-- workflow 只有出现在默认分支 `master` 时，Actions 页面才会出现 `Run workflow`；
+- 本地 `next` 的 upstream 必须指向 `origin/next`。如果当初是从上游建的分支，容易变成跟踪 `upstream/next`，
+  那样裸 `git push` 会试图推到 `fxfall/ZWRT`（没有权限）。用 `git branch --set-upstream-to=origin/next next` 修正；
+- workflow 只有出现在**默认分支**（现在是 `next`）时，Actions 页面才会出现 `Run workflow`；
 - `config/` 里已有 OpenWrt 自己的 `Config-build.in` 等文件，我们只新增 `*.config`，不冲突；
 - 以后同步上游（GitHub Desktop 的 `Sync fork` / merge）不会碰这些路径。
 
@@ -80,7 +86,9 @@ Actions → 选机型（Build ImmortalWrt (ZTE G7615AV5) / (STAR SG350H) / (ZTE 
 
 1. 给可刷机镜像加上版本标识，格式为
    `<原名>-<版本号>-<源码短SHA>-<UTC时间戳>-<类型>`，例如
-   `immortalwrt-zte-zx279133-zte_f7005mv3-25.12-SNAPSHOT-a8107b55-20261209-071530-squashfs-sysupgrade.bin`；
+   `zwrt-zte-zx279133-zte_f7005mv3-25.12-SNAPSHOT-a8107b55-20261209-071530-squashfs-sysupgrade.bin`
+   （`next` 把 `VERSION_DIST` 默认值改成了 `ZWRT`，所以前缀从 `immortalwrt-` 变成 `zwrt-`；
+   `master` 上的旧产物仍是 `immortalwrt-`）；
 2. 生成 `SHA256SUMS`；
 3. 以 `<机型>-<版本号>-<短SHA>-<时间戳>` 为 tag 创建 GitHub Release，把 `out/*` 作为**公开资产**上传；
 4. 同时保留 Actions artifact（30 天）作为备份。
@@ -274,7 +282,8 @@ LXC（Linux Containers）是共享宿主内核的系统级容器，能跑 Debian
 11. **包清单盘点**（manifest → `packages-*.txt`）；
 12. 收集产物 → 上传 build log → 上传固件 → **包闸**（`packages-missing.txt` 非空则失败）。
 
-产物（artifact 名分别为 `immortalwrt-zte-g7615av5` / `immortalwrt-star-sg350h` / `immortalwrt-zte-f7005mv3`）：
+产物（artifact 名分别为 `immortalwrt-zte-g7615av5` / `immortalwrt-star-sg350h` / `immortalwrt-zte-f7005mv3`，
+这是 workflow 里的固定标签，与固件文件名前缀无关；`next` 上产出的固件文件名前缀是 `zwrt-`）：
 
 ```text
 *_<device>-squashfs-sysupgrade.bin   # 主固件：tar（CONTROL + kernel + root）
@@ -326,7 +335,9 @@ build.config / packages-*.txt
 - 硬件常量只在薄壳：改机型/上限/格式只动那个十几行文件；
 - 预检会在机型被改名/搬走、`KERNEL_SIZE` 变化时第一时间失败；
 - feeds 从仓库 `feeds.conf.default` 读，pin 变了 `dl` 缓存自动换 key，不用手改；
-- 上游 `.github/workflows/zwrt-ci-gate.yml` 只在触及 `target/linux/zte/**` 等路径时跑，我们的文件不会触发它。
+- 上游 `.github/workflows/zwrt-ci-gate.yml` 只在**推到 `master`** 或对 `master` 的 PR、且触及 `target/linux/zte/**` 等路径时跑；
+  它不会在 `next` 上自动跑（`next` 上只保留 `workflow_dispatch` 手动触发）。我们的文件不会触发它。
+- 上游默认分支是 `next`，同步请针对分支操作，别在主页面点 “Sync fork” 的 *Discard commits*。
 
 ## 11. 常见失败
 
@@ -336,7 +347,7 @@ build.config / packages-*.txt
 | `配置文件不存在: config/xxx.config` | 该机型 config 没提交 |
 | `upstream 里找不到 define Device/xxx` | 上游改名/搬走了设备定义，核对 `target/linux/zte/image` |
 | `KERNEL_SIZE 改变了：上游 Nk，workflow 传入 Mk` | 改薄壳的 `kernel_limit_kb` |
-| `profile 未生效` | 仓库没同步到含该机型的 master，`Sync fork` |
+| `profile 未生效` | 仓库没同步到含该机型的默认分支（`next`），先 `git fetch origin && git merge --ff-only origin/next` |
 | `请求的包未被选中` | 包名错、feed 缺，或与仓库自带包重名（如 `luci-app-lxc`） |
 | `kernel 超过分区上限` / `kernel 不是裸 FIT` / `槽头 rootfs_size != 0` | 设备模板或 config 被改，立刻停下 |
 | `在产物 manifest 里不存在` | 构建成功但没装进去（同名包冲突 / 被 defconfig 丢弃），看 `packages-missing.txt` |
@@ -358,3 +369,70 @@ build.config / packages-*.txt
 
 SG350H 真实产物（1.4.0 测试版）：`kernel` 7,284,816 字节（槽头 + `0x1E0` 处 FIT、`rootfs_size=0`），
 `root` 20,669,440 字节（`hsqs`），`CONTROL=star_sg350h`，作为 `vendor-slot` 基线。
+
+## 13. 从 master 迁到 next（2026-12）
+
+### 为什么当初 `next` 加不进来
+
+GitHub 的 fork **只复制建 fork 那一刻存在的分支**，之后上游新建的分支不会自动出现；
+`evil000/ZWRT` 是早先 fork 的，所以只有 `master`，`next` 需要手动建。
+
+### 网页上建分支（最省事）
+
+1. `https://github.com/evil000/ZWRT/branches` → **New branch**
+2. 名称填 `next`，**Source 选 `fxfall/ZWRT` 的 `next`**（不是自己 fork 的 master）
+3. `Create new branch` —— 建出来的分支与上游同一个提交，`Sync fork` 从此可用
+4. `Settings → General → Default branch` 切到 `next`
+
+### 叠加本套文件
+
+上游 `next` 里这 8 个路径全都不存在，因此叠加**不会冲突**：
+
+```bash
+cd /Volumes/HikData/workspace/Github/ZWRT
+git fetch origin
+git switch next                     # 若还没有：git switch -c next upstream/next
+git checkout origin/master -- \
+  .github/workflows/build-zte-onu.yml \
+  .github/workflows/build-g7615av5.yml .github/workflows/build-sg350h.yml .github/workflows/build-f7005mv3.yml \
+  config/g7615av5.config config/sg350h.config config/f7005mv3.config build-README.md
+git commit -m "ci: ZTE ONU build core + g7615av5/sg350h/f7005mv3 shells (on next)"
+git push origin next
+```
+
+不要 `git cherry-pick` master 上那个构建提交：里面的 `build-sg350h.yml` / `build-g7615av5.yml` 是「修改」补丁，
+而上游 `next` 里没有这两个文件，会应用失败。`checkout -- <路径>` 直接落内容最稳。
+
+### 以后同步上游
+
+两种都可以，**只在这个分支上操作**：
+
+```bash
+# 方式一：merge（不改写历史，适合多人共用）
+git switch next
+git fetch upstream
+git merge upstream/next
+git push origin next
+
+# 方式二：rebase（历史最干净，只有一个本地提交）
+git switch next
+git fetch upstream
+git rebase upstream/next
+git push --force-with-lease origin next
+```
+
+网页 `/branches` 里对 `next` 点 **Sync fork → Update branch** 等价于 merge；如果它提供 **Discard commits**，别点。
+
+### 迁到 next 后必须知道的三处差异
+
+| 项 | master（旧） | next（新） |
+|---|---|---|
+| 固件文件名前缀 | `immortalwrt-` | **`zwrt-`**（`VERSION_DIST` 默认值从 `ImmortalWrt` 改成 `ZWRT`） |
+| 内核基线 | Linux 7.3.7 | Linux 7.3.8 |
+| 平台包 | `zte-core` 单包 | `zte-core` / `zte-client-limits` / `zte-wan-ports` / `npu-qos` / `sqm-npu-policy` / `zte-pon-tools` / `zte-fwslot` |
+
+产物校验用的是 `*squashfs-sysupgrade.bin` 通配，前缀变化**不影响**任何闸；
+只有文档示例和 `artifact 名` 需要心里有数。三个机型定义（`star_sg350h` / `zte_f7005mv3` / `zte_g7615av5`）
+在 `next` 上位置和 `KERNEL_SIZE`（32256 / 16384 / 16384 KiB）都没变，预检不用改。
+
+**换基线就等于换内核**：`next` 编出来的包不要直接拿去刷现网机器，先 `sysupgrade -T` + 实机预演。
