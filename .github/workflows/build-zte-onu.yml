@@ -326,6 +326,29 @@ jobs:
             exit 1
           fi
 
+      # 有些 feed 的包在 Build/Compile 里要调用 feed 仓库根上的脚本，例如
+      # cnleen9/luci-app-zte-mesh 的 openwrt/zte-mesh 需要 tools/build/launcher-arches.sh。
+      # ./scripts/feeds install 只把包目录挂进 package/feeds/<feed>/（符号链接到 feeds/<feed>/…），
+      # 包内用 $(CURDIR)/../../tools 找不到仓库根，于是 Build/Compile 会停在
+      # "no build script at ...; set ZTE_MESH_LAUNCHER_BUILD ..." 上。
+      # 包的 Makefile 里该变量是 `?=`，环境变量优先，所以这里把它写进 $GITHUB_ENV，
+      # 后续 make 步骤（同 job 的 env）就能直接读到。
+      - name: Detect feed build scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          found=""
+          for s in feeds/*/tools/build/launcher-arches.sh; do
+            echo "ZTE_MESH_LAUNCHER_BUILD=$PWD/$s" >> "$GITHUB_ENV"
+            echo "feed build script: $s"
+            echo "  -> ZTE_MESH_LAUNCHER_BUILD=$PWD/$s"
+            found=1
+          done
+          if [ -z "${found}" ]; then
+            echo "no feed build script detected（只在加了带 tools/build/launcher-arches.sh 的 feed 时出现）"
+          fi
+
       - name: Generate .config
         run: |
           set -euo pipefail

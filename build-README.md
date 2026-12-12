@@ -219,6 +219,33 @@ src-git lucky https://github.com/gdy666/luci-app-lucky.git
 再在 `packages` 填 `luci-app-lucky,luci-i18n-lucky-zh-cn`。
 第三方 feed 的代码会在构建时执行并进固件，只加你信任的源。
 
+> feed 名不能带连字符：`scripts/feeds` 的解析正则只接受 `\w+`（字母数字下划线），
+> 所以 `src-git zte-mesh …` 会被当成非法行，要写成 `src-git zte_mesh …`。
+
+### 例：zte-mesh（中兴组网控制器）
+
+`cnleen9/luci-app-zte-mesh` 提供三个 `arch:all` 的包：
+
+```text
+packages    : zte-mesh,luci-app-zte-mesh,luci-i18n-zte-mesh-zh-cn
+extra_feeds : src-git zte_mesh https://github.com/cnleen9/luci-app-zte-mesh.git
+```
+
+要点：
+
+- `zte-mesh` 里带原厂 **ARM32 (armv7)** multiapd 运行时，aarch64 上要靠内核 `CONFIG_COMPAT` 跑。
+  ZWRT 的 `target/linux/zte/zx279133/config-7.3` 已带 `CONFIG_COMPAT=y` + `CONFIG_SYSVIPC_COMPAT=y`，
+  所以**不用**额外塞 `qemu-arm-static`（那份 10.7 MB）；没开 COMPAT 的固件才需要模拟器。
+- 它的 `Build/Compile` 要调用 feed 仓库根上的 `tools/build/launcher-arches.sh`。
+  `feeds install` 只把包目录挂进 `package/feeds/<feed>/`，包内算不到仓库根，
+  所以核心 workflow 里有一步 `Detect feed build scripts`，把 `ZTE_MESH_LAUNCHER_BUILD`
+  指向 `feeds/<feed>/tools/build/launcher-arches.sh`（该变量在包 Makefile 里是 `?=`，环境变量优先）。
+  **换别的 feed 时同理**：只要它的包引用了 feed 仓库根上的脚本，这一步会自动认出来。
+- 体积：安装后约 10 MiB（apk 5.1 MB），root 镜像大约 +4.5 MB；三机型 flash 都够。
+- 三个包是一套（`luci-app-zte-mesh` 依赖 `zte-mesh`），要中文界面还得单独加 i18n 包。
+- 仓库地址：`cnleen9/luci-app-zte-mesh` 是活的（`Leenshady/luci-app-zte-mesh` 会重定向到它）；
+  他们文档里的 `cnjn/zte-mesh` 是旧 fork，别用。想固定版本就在 URL 后加 `^<40 位 sha>`。
+
 想固定带上、不依赖输入框，就直接写进 `config/<机型>.config`：
 
 ```conf
