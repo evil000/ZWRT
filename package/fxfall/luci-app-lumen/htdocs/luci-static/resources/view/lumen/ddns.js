@@ -219,9 +219,11 @@ return view.extend({
 		o.modalonly = true;
 		o.depends({ ipv6_enable: '1', ipv6_source: 'url' });
 
-		o = s.taboption('ipv6', form.Value, 'ipv6_cmd', _('获取命令'));
+		o = s.taboption('ipv6', form.Value, 'ipv6_cmd', _('获取命令'),
+			_('仅限管理员配置：以系统权限在隔离句柄与 8 秒超时约束下执行，提取首个公网 IPv6 地址（最长 256 字符）。'));
 		o.optional = true;
 		o.modalonly = true;
+		o.maxlength = 256;
 		o.depends({ ipv6_enable: '1', ipv6_source: 'cmd' });
 
 		/* IPv4 Tab */
@@ -250,9 +252,11 @@ return view.extend({
 		o.modalonly = true;
 		o.depends({ ipv4_enable: '1', ipv4_source: 'url' });
 
-		o = s.taboption('ipv4', form.Value, 'ipv4_cmd', _('获取命令'));
+		o = s.taboption('ipv4', form.Value, 'ipv4_cmd', _('获取命令'),
+			_('仅限管理员配置：以系统权限在隔离句柄与 8 秒超时约束下执行，提取首个公网 IPv4 地址（最长 256 字符）。'));
 		o.optional = true;
 		o.modalonly = true;
+		o.maxlength = 256;
 		o.depends({ ipv4_enable: '1', ipv4_source: 'cmd' });
 
 		o = s.option(form.DummyValue, '_ddns_live', _('状态'));

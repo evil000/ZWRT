@@ -1,17 +1,30 @@
 #!/usr/bin/env ucode
 'use strict';
-import { readfile, writefile, realpath, glob, basename, unlink, open, rename } from "fs";
+import { readfile, writefile, realpath, readlink, glob, basename, unlink, open, rename, mkdir } from "fs";
 import { is_equal } from "/usr/share/hostap/common.uc";
 let nl = require("nl80211");
 
 let board_file = "/etc/board.json";
+let lock_file = "/var/lock/board_json.lock";
+
+mkdir("/var/lock");
+// Use "ae" (O_CREAT|O_APPEND|O_CLOEXEC), never "w" (O_TRUNC), so we do not
+// truncate /bin/lock's PID file while board_detect holds the flock.
+let lock_fd = open(lock_file, "ae");
+if (lock_fd)
+	lock_fd.lock("x");
+
 function load_board_data(path) {
 	let raw = readfile(path);
 	if (!raw)
 		return null;
 	try {
 		let parsed = json(raw);
-		return (type(parsed) == "object") ? parsed : null;
+		if (type(parsed) != "object")
+			return null;
+		if (!parsed.model || !parsed.network)
+			return null;
+		return parsed;
 	} catch (e) {
 		return null;
 	}
@@ -20,14 +33,19 @@ function load_board_data(path) {
 let prev_board_data = load_board_data(board_file);
 if (!prev_board_data) {
 	system(["logger", "-t", "wifi-detect", "-p", "daemon.warn",
-		"/etc/board.json missing or corrupt, regenerating via board_detect"]);
-	unlink(board_file);
+		"/etc/board.json missing or incomplete, regenerating via board_detect"]);
+	if (lock_fd)
+		lock_fd.lock("u");
 	system(["/bin/board_detect", board_file]);
+	if (lock_fd)
+		lock_fd.lock("x");
 	prev_board_data = load_board_data(board_file);
 	if (!prev_board_data)
 		exit(1);
 }
 let board_data = load_board_data(board_file);
+if (!board_data)
+	exit(1);
 
 function phy_idx(name) {
 	return +rtrim(readfile(`/sys/class/ieee80211/${name}/index`));
@@ -270,7 +288,8 @@ function wiphy_detect() {
 cleanup();
 wiphy_detect();
 if (!is_equal(prev_board_data, board_data)) {
-	let new_file = board_file + ".new";
+	let pid = readlink("/proc/self") || "0";
+	let new_file = `${board_file}.new.${pid}`;
 	unlink(new_file);
 	let f = open(new_file, "wx");
 	if (!f)
@@ -288,3 +307,5 @@ if (!is_equal(prev_board_data, board_data)) {
 	rename(new_file, board_file);
 	system(["fsync", "/etc"]);
 }
+if (lock_fd)
+	lock_fd.close();

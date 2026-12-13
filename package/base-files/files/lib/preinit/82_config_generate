@@ -3,7 +3,8 @@ do_config_generate() {
 
 	if [ -s /etc/board.json ]; then
 		if [ -x /usr/bin/jsonfilter ]; then
-			/usr/bin/jsonfilter -i /etc/board.json -e '@' >/dev/null 2>&1 && valid=1
+			/usr/bin/jsonfilter -i /etc/board.json -e '@.model' >/dev/null 2>&1 && \
+			/usr/bin/jsonfilter -i /etc/board.json -e '@.network' >/dev/null 2>&1 && valid=1
 		else
 			valid=1
 		fi
@@ -11,8 +12,7 @@ do_config_generate() {
 
 	[ "$valid" = "1" ] || {
 		if [ -e /etc/board.json ]; then
-			echo "- warning: /etc/board.json is empty or corrupt, regenerating -"
-			rm -f /etc/board.json
+			echo "- warning: /etc/board.json is missing or incomplete, regenerating -"
 		fi
 
 		# This allows /etc/board.d/* scripts to use values from the uboot environment

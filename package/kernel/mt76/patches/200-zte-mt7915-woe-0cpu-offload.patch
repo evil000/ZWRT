@@ -872,7 +872,7 @@ Stage 3 (0-CPU hardware WOE D-16a/b + D-21 LAN<->Wi-Fi L2 bridge offload):
  }
  
  static int mt7915_sta_set_txpwr(struct ieee80211_hw *hw,
-@@ -1800,6 +1877,26 @@
+@@ -1800,6 +1877,35 @@
  	else
  		path->mtk_wdma.wcid = 0x3ff;
  
@@ -890,7 +890,16 @@ Stage 3 (0-CPU hardware WOE D-16a/b + D-21 LAN<->Wi-Fi L2 bridge offload):
 +{
 +	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
 +	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++	struct wireless_dev *wdev = vif ? ieee80211_vif_to_wdev(vif) : NULL;
 +
++	if (!mt7915_zte_woe_is_active(dev))
++		return -ENODEV;
++	if (!vif || (vif->type != NL80211_IFTYPE_AP &&
++		     vif->type != NL80211_IFTYPE_AP_VLAN &&
++		     !(vif->type == NL80211_IFTYPE_STATION &&
++		       (test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags) ||
++			(wdev && wdev->use_4addr)))))
++		return -EOPNOTSUPP;
 +	if (msta->wcid.idx > MT7915_WTBL_STA)
 +		return -EIO;
 +
@@ -899,7 +908,7 @@ Stage 3 (0-CPU hardware WOE D-16a/b + D-21 LAN<->Wi-Fi L2 bridge offload):
  	ctx->dev = NULL;
  
  	return 0;
-@@ -1874,6 +1971,8 @@
+@@ -1874,6 +1980,8 @@
  #ifdef CONFIG_NET_MEDIATEK_SOC_WED
  	.net_fill_forward_path = mt7915_net_fill_forward_path,
  	.net_setup_tc = mt76_wed_net_setup_tc,
@@ -919,7 +928,7 @@ Stage 3 (0-CPU hardware WOE D-16a/b + D-21 LAN<->Wi-Fi L2 bridge offload):
  #endif
 --- /dev/null
 +++ b/mt7915/zte_woe.c
-@@ -0,0 +1,1551 @@
+@@ -0,0 +1,1563 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279132 / ZX279133 0-CPU Hardware WOE Adapter for mt76 / mt7915e (MT7916)
@@ -2257,14 +2266,26 @@ Stage 3 (0-CPU hardware WOE D-16a/b + D-21 LAN<->Wi-Fi L2 bridge offload):
 +}
 +
 +/* mac80211 VIF / STA / BA control-plane hooks */
++static bool mt7915_woe_vif_supported(struct ieee80211_vif *vif,
++				     const struct wireless_dev *wdev)
++{
++	if (!vif || !wdev)
++		return false;
++	/* Exclude 802.11s MESH_POINT (6-addr Mesh Header) and 3-addr STA;
++	 * allow AP, 4-addr WDS AP_VLAN, and 4-addr WDS STA backhaul.
++	 */
++	return vif->type == NL80211_IFTYPE_AP ||
++	       vif->type == NL80211_IFTYPE_AP_VLAN ||
++	       (vif->type == NL80211_IFTYPE_STATION && wdev->use_4addr);
++}
++
 +static struct net_device *mt7915_woe_vif_ndev(struct ieee80211_vif *vif)
 +{
-+	struct wireless_dev *wdev;
++	struct wireless_dev *wdev = vif ? ieee80211_vif_to_wdev(vif) : NULL;
 +
-+	if (!vif)
++	if (!mt7915_woe_vif_supported(vif, wdev))
 +		return NULL;
-+	wdev = ieee80211_vif_to_wdev(vif);
-+	return wdev ? wdev->netdev : NULL;
++	return wdev->netdev;
 +}
 +
 +void mt7915_zte_woe_vif_update(struct mt7915_dev *dev,
