@@ -43,12 +43,17 @@ return view.extend({
 				E('td', {}, o.alias || '-'),
 				E('td', {}, o.whitelisted ? api.pill('ok', '已授权') : api.pill('warn', '未授权')),
 				E('td', {}, E('button', {
+					'type': 'button',
 					'class': 'zfttr-btn zfttr-btn-danger',
 					'click': function() {
-						if (!window.confirm('确认移除从光猫 [' + (o.alias || o.sn) + '] 的登记与白名单记录？'))
-							return;
-						api.deleteOnu({ sn: o.sn }).then(function() {
-							self.reloadView(container);
+						api.confirmModal('移除白名单记录', '确认移除从光猫 [' + (o.alias || o.sn) + '] 的登记与白名单记录？', '确认移除', function() {
+							return api.deleteOnu({ sn: o.sn }).then(function(res) {
+								if (!res || res.ok !== false) {
+									ui.addTimeLimitedNotification(null, E('p', {}, '已移除白名单记录'), 3000, 'notice');
+									self.reloadView(container);
+								}
+								return res;
+							});
 						});
 					}
 				}, '移除记录'))
@@ -74,8 +79,11 @@ return view.extend({
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '透传 IPTV 组播 VLAN (0=关闭)'), iptvVid ]),
 					E('div', { 'class': 'zfttr-actions' }, [
 						E('button', {
+							'type': 'button',
 							'class': 'zfttr-btn zfttr-btn-primary',
-							'click': function() {
+							'click': function(ev) {
+								var btn = ev.currentTarget;
+								if (btn) btn.disabled = true;
 								api.setGlobal({
 									enabled: enInput.checked,
 									auto_bridge: brInput.checked,
@@ -86,12 +94,16 @@ return view.extend({
 									max_mbps: Number(mMbps.value),
 									iptv_vlan: Number(iptvVid.value)
 								}).then(function(res) {
+									if (btn) btn.disabled = false;
 									if (res && res.ok === false)
-										ui.addNotification(null, E('p', {}, res.error), 'danger');
+										ui.addTimeLimitedNotification(null, E('p', {}, res.error || '配置保存失败'), 4500, 'danger');
 									else {
-										ui.addNotification(null, E('p', {}, 'FTTR 全局业务配置已生效'), 'info');
+										ui.addTimeLimitedNotification(null, E('p', {}, 'FTTR 全局业务配置已生效'), 3000, 'notice');
 										self.reloadView(container);
 									}
+								}).catch(function(err) {
+									if (btn) btn.disabled = false;
+									ui.addTimeLimitedNotification(null, E('p', {}, (err && err.message) ? err.message : String(err)), 4500, 'danger');
 								});
 							}
 						}, '保存并应用')
@@ -104,13 +116,24 @@ return view.extend({
 					E('div', { 'style': 'flex:1;min-width:180px;' }, newSn),
 					E('div', { 'style': 'flex:1;min-width:160px;' }, newAlias),
 					E('button', {
+						'type': 'button',
 						'class': 'zfttr-btn zfttr-btn-primary',
-						'click': function() {
+						'click': function(ev) {
+							var btn = ev.currentTarget;
+							if (btn) btn.disabled = true;
 							api.saveOnu({ sn: newSn.value, alias: newAlias.value, whitelisted: true }).then(function(res) {
-								if (res && res.ok === false)
-									ui.addNotification(null, E('p', {}, res.error), 'danger');
-								else
+								if (btn) btn.disabled = false;
+								if (res && res.ok === false) {
+									ui.addTimeLimitedNotification(null, E('p', {}, res.error || '添加白名单失败'), 4500, 'danger');
+								} else {
+									newSn.value = '';
+									newAlias.value = '';
+									ui.addTimeLimitedNotification(null, E('p', {}, '已添加白名单节点'), 3000, 'notice');
 									self.reloadView(container);
+								}
+							}).catch(function(err) {
+								if (btn) btn.disabled = false;
+								ui.addTimeLimitedNotification(null, E('p', {}, (err && err.message) ? err.message : String(err)), 4500, 'danger');
 							});
 						}
 					}, '添加白名单节点')

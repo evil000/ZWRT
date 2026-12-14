@@ -69,6 +69,7 @@ return view.extend({
 			var syncBtns = [];
 			if (isSingbox) {
 				syncBtns.push(E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-action',
 					'click': function(ev) {
 						ev.preventDefault();
@@ -86,6 +87,7 @@ return view.extend({
 				}, _('更新 sing-box 规则集 (.srs)')));
 			} else {
 				syncBtns.push(E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-action',
 					'click': function(ev) {
 						ev.preventDefault();
@@ -102,6 +104,7 @@ return view.extend({
 					}
 				}, _('更新精简 GeoIP 库')));
 				syncBtns.push(E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-neutral',
 					'click': function(ev) {
 						ev.preventDefault();
@@ -123,6 +126,7 @@ return view.extend({
 			}
 
 			syncBtns.push(E('button', {
+				'type': 'button',
 				'class': 'btn cbi-button cbi-button-reload',
 				'click': function(ev) {
 					ev.preventDefault();

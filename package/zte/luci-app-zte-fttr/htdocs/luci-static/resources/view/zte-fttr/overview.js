@@ -35,8 +35,11 @@ return view.extend({
 			]);
 		});
 
+		var errEl = E('div', { 'class': 'alert-message danger', 'style': 'display:none;margin-bottom:10px;' });
+
 		ui.showModal('从光猫节点详情 — ' + (onu.alias || onu.sn), [
 			E('div', { 'class': 'zfttr-modal' }, [
+				errEl,
 				E('div', { 'class': 'zfttr-form' }, [
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '设备 SN'), E('strong', {}, onu.sn) ]),
 					E('div', { 'class': 'zfttr-row' }, [ E('label', {}, '终端型号 / GEM'), E('span', {}, (onu.model || '-') + ' (GEM: ' + (onu.data_gem || '-') + ')') ]),
@@ -50,24 +53,38 @@ return view.extend({
 						E('tbody', {}, uniRows)
 					])
 				]) : '',
-				E('div', { 'class': 'zfttr-actions', 'style': 'margin-top:16px;justify-content:flex-end;' }, [
+				E('div', { 'class': 'zfttr-actions button-row', 'style': 'margin-top:16px;justify-content:flex-end;' }, [
+					E('button', { 'type': 'button', 'class': 'btn zfttr-btn', 'click': ui.hideModal }, '取消'),
 					onu.onu_id >= 0 ? E('button', {
-						'class': 'zfttr-btn',
+						'type': 'button',
+						'class': 'btn zfttr-btn zfttr-btn-danger',
 						'click': function() {
-							if (!window.confirm('确认对从光猫 [' + (onu.alias || onu.sn) + '] 执行重测距/重启？该房间网络将短暂中断。'))
-								return;
-							self.busy = true;
-							api.oltAction({ cmd: 'reboot_onu', onu_id: onu.onu_id }).then(function() {
-								self.busy = false;
-								ui.hideModal();
-								self.refresh(container);
-							}).catch(function() { self.busy = false; });
+							api.confirmModal(
+								'重测距 / 重启从光猫',
+								'确认对从光猫 [' + (onu.alias || onu.sn) + '] 执行重测距/重启？该房间网络将短暂中断。',
+								'重测距/重启',
+								function() {
+									self.busy = true;
+									return api.oltAction({ cmd: 'reboot_onu', onu_id: onu.onu_id }).then(function(res) {
+										self.busy = false;
+										self.refresh(container);
+										return res;
+									}).catch(function(err) {
+										self.busy = false;
+										throw err;
+									});
+								},
+								function() {
+									self.openOnuModal(onu, container);
+								}
+							);
 						}
 					}, '重测距/重启从光猫') : '',
-					E('button', { 'class': 'zfttr-btn', 'click': ui.hideModal }, '取消'),
 					E('button', {
-						'class': 'zfttr-btn zfttr-btn-primary',
+						'type': 'button',
+						'class': 'btn zfttr-btn zfttr-btn-primary',
 						'click': function() {
+							errEl.style.display = 'none';
 							self.busy = true;
 							api.saveOnu({
 								sn: onu.sn,
@@ -76,17 +93,22 @@ return view.extend({
 							}).then(function(res) {
 								self.busy = false;
 								if (res && res.ok === false) {
-									ui.addNotification(null, E('p', {}, res.error || '保存失败'), 'danger');
+									errEl.textContent = res.error || '保存失败';
+									errEl.style.display = '';
 									return;
 								}
 								ui.hideModal();
 								self.refresh(container);
-							}).catch(function() { self.busy = false; });
+							}).catch(function(err) {
+								self.busy = false;
+								errEl.textContent = (err && err.message) ? err.message : '保存失败';
+								errEl.style.display = '';
+							});
 						}
 					}, '保存设置')
 				])
 			])
-		]);
+		], 'cbi-modal');
 	},
 
 	renderBody: function(data, container) {
@@ -117,6 +139,7 @@ return view.extend({
 				E('td', {}, api.fmtDbm(o.onu_rx_dbm)),
 				E('td', {}, api.fmtDbm(o.olt_rx_dbm)),
 				E('td', {}, E('button', {
+					'type': 'button',
 					'class': 'zfttr-btn',
 					'click': function() {
 						self.selectedSn = o.sn;
@@ -139,6 +162,7 @@ return view.extend({
 					]),
 					E('div', { 'class': 'zfttr-actions' }, [
 						E('button', {
+							'type': 'button',
 							'class': 'zfttr-btn',
 							'disabled': !fttrEnabled ? 'disabled' : null,
 							'click': function() {
@@ -148,19 +172,29 @@ return view.extend({
 							}
 						}, '立即扫描从光猫'),
 						E('button', {
+							'type': 'button',
 							'class': 'zfttr-btn ' + (olt.laser_on ? 'zfttr-btn-danger' : 'zfttr-btn-primary'),
 							'disabled': !fttrEnabled ? 'disabled' : null,
 							'click': function() {
 								if (!fttrEnabled)
 									return;
-								if (olt.laser_on && !window.confirm('确认关闭下行 1490nm 激光器？所有下挂 FTTR 从光猫将立即断纤下线。'))
+								var doLaser = function() {
+									var cmd = olt.laser_on ? 'laser_off' : 'laser_on';
+									self.busy = true;
+									return api.oltAction({ cmd: cmd, onu_id: -1 }).then(function(res) {
+										self.busy = false;
+										self.refresh(container);
+										return res;
+									}).catch(function(err) {
+										self.busy = false;
+										throw err;
+									});
+								};
+								if (olt.laser_on) {
+									api.confirmModal('关闭下行激光器', '确认关闭下行 1490nm 激光器？所有下挂 FTTR 从光猫将立即断纤下线。', '确认关闭', doLaser);
 									return;
-								var cmd = olt.laser_on ? 'laser_off' : 'laser_on';
-								self.busy = true;
-								api.oltAction({ cmd: cmd, onu_id: -1 }).then(function() {
-									self.busy = false;
-									self.refresh(container);
-								}).catch(function() { self.busy = false; });
+								}
+								doLaser();
 							}
 						}, !fttrEnabled ? 'FTTR 服务未启用' : (olt.laser_on ? '关闭下行激光器' : '开启下行激光器'))
 					])

@@ -26,7 +26,8 @@
 					"save_quick",
 					"save_node_override",
 					"save_advanced",
-					"mesh_action"
+					"mesh_action",
+					"client_action"
 				]
 			}
 		}

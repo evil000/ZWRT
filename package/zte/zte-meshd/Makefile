@@ -3,8 +3,8 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=zte-meshd
-PKG_VERSION:=2.2.0
-PKG_RELEASE:=3
+PKG_VERSION:=3.0.0
+PKG_RELEASE:=4
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 PKG_LICENSE:=GPL-2.0-only
 
@@ -14,7 +14,7 @@ define Package/zte-meshd
   SECTION:=net
   CATEGORY:=Network
   SUBMENU:=Wireless
-  TITLE:=ZWRT Unified Wi-Fi Mesh, Multi-OEM Direct Onboarding & FTTR Controller
+  TITLE:=ZWRT Wi-Fi Mesh & EasyMesh Controller Daemon
   DEPENDS:=+wifi-scripts +iwinfo +libubox +libubus +libblobmsg-json \
            +ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-uci +ucode-mod-uloop
 endef

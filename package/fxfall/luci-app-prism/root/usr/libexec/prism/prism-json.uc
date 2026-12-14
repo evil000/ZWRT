@@ -46,6 +46,164 @@ function is_ip_literal(host) {
 	return is_ipv4_literal(host) || is_ipv6_literal(host);
 }
 
+function parse_ipv4_u32(host) {
+	if (!is_ipv4_literal(host))
+		return -1;
+	let m = split(host, '.');
+	return (((int(m[0]) * 256) + int(m[1])) * 256 + int(m[2])) * 256 + int(m[3]);
+}
+
+function mask_ipv4_u32(ipn, plen) {
+	if (plen <= 0)
+		return 0;
+	if (plen >= 32)
+		return ipn;
+	let step = 1 << (32 - plen);
+	return int(ipn / step) * step;
+}
+
+function parse_ipv4_cidr(s, min_bits, max_bits) {
+	if (type(s) != 'string')
+		return null;
+	let p = split(trim_str(s), '/');
+	if (length(p) != 2 || !match(p[1], /^[0-9]+$/))
+		return null;
+	let ipn = parse_ipv4_u32(p[0]);
+	let bits = int(p[1]);
+	if (ipn < 0 || bits < min_bits || bits > max_bits)
+		return null;
+	return { raw: p[0] + '/' + bits, ipn: ipn, bits: bits };
+}
+
+function ipv4_cidr_overlaps(c1, c2) {
+	let a = parse_ipv4_cidr(c1, 1, 32);
+	let b = parse_ipv4_cidr(c2, 1, 32);
+	if (!a || !b)
+		return false;
+	let m = (a.bits < b.bits) ? a.bits : b.bits;
+	return mask_ipv4_u32(a.ipn, m) == mask_ipv4_u32(b.ipn, m);
+}
+
+function parse_hex16(s) {
+	if (type(s) != 'string' || s == '' || length(s) > 4 || !match(s, /^[0-9A-Fa-f]+$/))
+		return -1;
+	return int(s, 16);
+}
+
+function parse_ipv6_words(ip) {
+	if (type(ip) != 'string' || ip == '' || index(ip, ':::') >= 0)
+		return null;
+	if (match(ip, /^:[^:]/) || match(ip, /[^:]:$/))
+		return null;
+	let words = [ 0, 0, 0, 0, 0, 0, 0, 0 ];
+	let dc = index(ip, '::');
+	if (dc >= 0) {
+		let left = substr(ip, 0, dc);
+		let right = substr(ip, dc + 2);
+		if (index(right, '::') >= 0)
+			return null;
+		let la = (left == '') ? [] : split(left, ':');
+		let ra = (right == '') ? [] : split(right, ':');
+		if (length(la) + length(ra) > 7)
+			return null;
+		let pos = 0;
+		for (let seg in la) {
+			let v = parse_hex16(seg);
+			if (v < 0)
+				return null;
+			words[pos++] = v;
+		}
+		pos += 8 - (length(la) + length(ra));
+		for (let seg in ra) {
+			let v = parse_hex16(seg);
+			if (v < 0)
+				return null;
+			words[pos++] = v;
+		}
+	} else {
+		let la = split(ip, ':');
+		if (length(la) != 8)
+			return null;
+		for (let i = 0; i < 8; i++) {
+			let v = parse_hex16(la[i]);
+			if (v < 0)
+				return null;
+			words[i] = v;
+		}
+	}
+	return words;
+}
+
+function parse_ipv6_cidr(s, min_bits, max_bits) {
+	if (type(s) != 'string')
+		return null;
+	let p = split(trim_str(s), '/');
+	if (length(p) != 2 || !match(p[1], /^[0-9]+$/))
+		return null;
+	let w = parse_ipv6_words(p[0]);
+	let bits = int(p[1]);
+	if (!w || bits < min_bits || bits > max_bits)
+		return null;
+	return { raw: p[0] + '/' + bits, words: w, bits: bits };
+}
+
+function ipv6_cidr_overlaps(c1, c2) {
+	let a = parse_ipv6_cidr(c1, 1, 128);
+	let b = parse_ipv6_cidr(c2, 1, 128);
+	if (!a || !b)
+		return false;
+	let m = (a.bits < b.bits) ? a.bits : b.bits;
+	for (let i = 0; i < 8; i++) {
+		if (i * 16 >= m)
+			return true;
+		if ((i + 1) * 16 <= m) {
+			if (a.words[i] != b.words[i])
+				return false;
+		} else {
+			let shift = 16 - (m - i * 16);
+			if ((a.words[i] >> shift) != (b.words[i] >> shift))
+				return false;
+		}
+	}
+	return true;
+}
+
+function select_safe_tun_addr4(preferred, fake_cidr) {
+	let cands = [
+		'172.19.0.1/30',
+		'172.31.255.253/30',
+		'10.255.255.253/30',
+		'192.168.255.253/30',
+		'100.127.255.253/30',
+		'172.29.255.253/30'
+	];
+	let pref = parse_ipv4_cidr(preferred, 8, 30);
+	if (pref && !ipv4_cidr_overlaps(pref.raw, fake_cidr))
+		return pref.raw;
+	for (let c in cands) {
+		if (!ipv4_cidr_overlaps(c, fake_cidr))
+			return c;
+	}
+	return '172.19.0.1/30';
+}
+
+function select_safe_tun_addr6(preferred, fake_cidr) {
+	let cands = [
+		'fdfe:dcba:9876::1/126',
+		'fdff:7072:6973:6d00::1/126',
+		'fd70:7269:736d::1/126',
+		'fcff:7072:6973:6d00::1/126'
+	];
+	let pref = parse_ipv6_cidr(preferred, 8, 126);
+	if (pref && !ipv6_cidr_overlaps(pref.raw, fake_cidr))
+		return pref.raw;
+	for (let c in cands) {
+		if (!ipv6_cidr_overlaps(c, fake_cidr))
+			return c;
+	}
+	return 'fdfe:dcba:9876::1/126';
+}
+
 function parse_host_port(addr, default_port) {
 	let host = addr;
 	let port = default_port;
@@ -454,6 +612,8 @@ let sniffer_en = (getenv('PRISM_SNIFFER') || '1') == '1';
 let bypass_cn = (getenv('PRISM_BYPASS_CN') || '1') == '1';
 let fake4 = trim_str(getenv('PRISM_FAKE4') || '198.18.0.0/15');
 let fake6 = trim_str(getenv('PRISM_FAKE6') || 'fc00::/18');
+let tun_addr4 = select_safe_tun_addr4(getenv('PRISM_TUN_ADDR4') || '', fake4);
+let tun_addr6 = select_safe_tun_addr6(getenv('PRISM_TUN_ADDR6') || '', fake6);
 let cache_db = trim_str(getenv('PRISM_CACHE_DB') || getenv('PRISM_CACHE_FILE') || (runtime_dir + '/cache-singbox.db'));
 
 // 1. Outbounds & Endpoints Normalization
@@ -615,9 +775,9 @@ if (primary_proxy_tag == null) {
 
 // 2. Inbounds (TUN + optional TPROXY in hybrid mode + Mixed + DNS listener)
 let listen_addr = ipv6_en ? '::' : '0.0.0.0';
-let tun_addrs = [ '198.18.0.1/30' ];
+let tun_addrs = [ tun_addr4 ];
 if (ipv6_en)
-	push(tun_addrs, 'fdfe:dcba:9876::1/126');
+	push(tun_addrs, tun_addr6);
 
 let inbounds = [
 	{

@@ -356,7 +356,9 @@ export default {
 			if (!is_5gh && band == profile.backhaul_band && profile.backhaul_mode != 'wired' &&
 			    profile.arch_mode != 'zte_oem_1905')
 				chan = profile.backhaul_channel || '36';
-			const safe_ht = this.cap_htmode(band, node_ov?.[`${bkey}_htmode`] || node_ov?.[`${fb_bkey}_htmode`] || d.raw.htmode);
+			let safe_ht = this.cap_htmode(band, node_ov?.[`${bkey}_htmode`] || node_ov?.[`${fb_bkey}_htmode`] || d.raw.htmode);
+			if (profile.wifi5_compat)
+				safe_ht = (band == '5g') ? 'VHT80' : 'HT40';
 
 			uci.set('wireless', d.section, 'disabled', dis);
 			uci.set('wireless', d.section, 'channel', chan);
@@ -438,6 +440,22 @@ export default {
 				uci.set('wireless', g_sec, 'encryption', g_enc);
 				if (g_enc != 'none')
 					uci.set('wireless', g_sec, 'key', profile.guest_key);
+			}
+
+			/* 2b. Dedicated 2.4GHz WPA2-PSK IoT VAP */
+			if (profile.iot_enabled && band == '2g' && !ctx.sched_mute_all && length(profile.iot_ssid || '') > 0) {
+				const iot_sec = `zmesh_iot_${sec_key}`;
+				const iot_enc = map_mtwifi_uci_enc('psk2', profile.iot_key);
+				uci.set('wireless', iot_sec, 'wifi-iface');
+				uci.set('wireless', iot_sec, 'zmesh_managed', '1');
+				uci.set('wireless', iot_sec, 'device', d.section);
+				uci.set('wireless', iot_sec, 'ifname', `${pfx}${vap_idx++}`);
+				uci.set('wireless', iot_sec, 'network', 'lan');
+				uci.set('wireless', iot_sec, 'mode', 'ap');
+				uci.set('wireless', iot_sec, 'ssid', utf8_truncate(profile.iot_ssid, 32));
+				uci.set('wireless', iot_sec, 'encryption', iot_enc);
+				if (iot_enc != 'none')
+					uci.set('wireless', iot_sec, 'key', profile.iot_key);
 			}
 
 			/* 3. Extra Multi-BSS Slots (`ra2..` / `rax2..`) */
@@ -530,6 +548,17 @@ export default {
 		const clients = [];
 		const net_devs = [ ...glob('/sys/class/net/ra*'), ...glob('/sys/class/net/rax*') ];
 		const seen_if = {};
+		const vap_meta = {};
+		const uci = cursor();
+		if (uci.load('wireless')) {
+			uci.foreach('wireless', 'wifi-iface', (s) => {
+				if (!s.ifname) return;
+				const sn = '' + (s['.name'] || '');
+				const vrole = (index(sn, 'zmesh_guest_') == 0) ? 'guest' :
+					      ((index(sn, 'zmesh_iot_') == 0) ? 'iot' : 'main');
+				vap_meta[s.ifname] = { ssid: s.ssid || '', vap_role: vrole };
+			});
+		}
 
 		for (let p in net_devs) {
 			const ifn = basename(p);
@@ -540,6 +569,8 @@ export default {
 				continue;
 
 			const is_5g = (index(ifn, 'rax') == 0);
+			const bmac = lc(trim(readfile(`${p}/address`) || ''));
+			const vmeta = vap_meta[ifn] || { ssid: '', vap_role: 'main' };
 			const fp = popen(`/usr/bin/iwinfo ${ifn} assoclist 2>/dev/null`, 'r');
 			if (!fp)
 				continue;
@@ -553,8 +584,13 @@ export default {
 					if (cur) push(clients, cur);
 					cur = {
 						mac: lc(m_sta[1]),
+						bssid: bmac,
+						ssid: vmeta.ssid,
+						vap_role: vmeta.vap_role,
+						conn_type: 'wifi',
 						ifname: ifn,
 						band: is_5g ? '5G' : '2.4G',
+						wifi_gen: 0,
 						signal: +m_sta[3],
 						rx_mbps: 0,
 						tx_mbps: 0
@@ -566,6 +602,10 @@ export default {
 					if (m_rx) cur.rx_mbps = int(+m_rx[1]);
 					const m_tx = match(line, /TX:\s*([0-9.]+)\s*MBit/i);
 					if (m_tx) cur.tx_mbps = int(+m_tx[1]);
+					if (index(line, 'EHT') >= 0) cur.wifi_gen = 7;
+					else if (index(line, 'HE') >= 0 && cur.wifi_gen < 6) cur.wifi_gen = 6;
+					else if (index(line, 'VHT') >= 0 && cur.wifi_gen < 5) cur.wifi_gen = 5;
+					else if (index(line, 'MCS') >= 0 && cur.wifi_gen < 4) cur.wifi_gen = 4;
 				}
 			}
 			if (cur) push(clients, cur);

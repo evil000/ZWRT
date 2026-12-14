@@ -134,3 +134,16 @@ body.dark .zfttr-modal {
 	.zfttr-card { padding: 14px; }
 	.zfttr-row { grid-template-columns: 1fr; gap: 5px; }
 }
+
+.zfttr-root input[type="checkbox"],
+.zfttr-root input[type="radio"],
+.zfttr-modal input[type="checkbox"],
+.zfttr-modal input[type="radio"] {
+	width: 16px !important;
+	height: 16px !important;
+	min-width: 16px !important;
+	min-height: 16px !important;
+	padding: 0 !important;
+	margin: 0 !important;
+	accent-color: var(--zfttr-accent);
+}

@@ -24,14 +24,19 @@ function buildExternalUrl(domItem, pubV6, tls, port, pathPfx) {
 
 return view.extend({
 	load: function() {
-		return uci.load('lumen').then(function() {
-			return api.status().catch(function() { return {}; });
+		return Promise.all([
+			uci.load('lumen'),
+			api.status().catch(function() { return {}; })
+		]).then(function(res) {
+			return res[1];
 		});
 	},
 
 	render: function(latestSt) {
 		latestSt = latestSt || {};
 		var topHost = E('div', {}, [ api.renderStatusBar(latestSt) ]);
+		var pollBusy = false;
+		var lastSig = api.statusSignature(latestSt);
 
 		var renderListenCell = function(section_id) {
 			var port = uci.get('lumen', section_id, 'listen_port') || '-';
@@ -56,10 +61,13 @@ return view.extend({
 			return E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:4px;align-items:center;' }, [ protoBadge, stateBadge ]);
 		};
 
-		poll.add(function() {
+		var refreshLive = function() {
 			return api.status().then(function(st) {
 				if (!st) return;
+				var sig = api.statusSignature(st);
 				latestSt = st;
+				if (sig === lastSig) return;
+				lastSig = sig;
 				dom.content(topHost, api.renderStatusBar(st));
 				if (!document.querySelector('body.modal-overlay-active')) {
 					document.querySelectorAll('td[data-name="_listen_col"]').forEach(function(td) {
@@ -69,6 +77,28 @@ return view.extend({
 					});
 				}
 			}).catch(function() {});
+		};
+
+		var onVisChange = function() {
+			if (!document.body.contains(topHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return;
+			}
+			if (!document.hidden && !pollBusy) {
+				pollBusy = true;
+				refreshLive().finally(function() { pollBusy = false; });
+			}
+		};
+		document.addEventListener('visibilitychange', onVisChange);
+
+		poll.add(function() {
+			if (!document.body.contains(topHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return false;
+			}
+			if (document.hidden || pollBusy) return;
+			pollBusy = true;
+			return refreshLive().finally(function() { pollBusy = false; });
 		}, 10);
 
 		var m = new form.Map('lumen', _('反向代理'),
@@ -183,10 +213,9 @@ return view.extend({
 		o.depends('mode', 'proxy');
 
 		o = s.taboption('route', form.DummyValue, '_lan_hosts_pick', _('局域网设备快选'));
-		o.rawhtml = true;
 		o.modalonly = true;
 		o.depends('mode', 'proxy');
-		o.cfgvalue = function(section_id) {
+		o.renderWidget = function(section_id) {
 			return api.renderLanHostQuickFill(section_id, 'backend_url', latestSt, true);
 		};
 
@@ -239,11 +268,10 @@ return view.extend({
 		o.depends('acl_mode', 'deny');
 
 		o = s.taboption('acl', form.DummyValue, '_acl_presets', _('快捷网段'));
-		o.rawhtml = true;
 		o.modalonly = true;
 		o.depends('acl_mode', 'allow');
 		o.depends('acl_mode', 'deny');
-		o.cfgvalue = function(section_id) {
+		o.renderWidget = function(section_id) {
 			return api.renderAclPresetButtons(section_id, latestSt);
 		};
 

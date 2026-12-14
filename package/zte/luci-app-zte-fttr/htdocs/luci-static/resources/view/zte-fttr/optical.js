@@ -29,20 +29,34 @@ return view.extend({
 				E('td', {}, loss),
 				E('td', {}, api.fmtDbm(o.olt_rx_dbm)),
 				E('td', {}, o.onu_id >= 0 ? E('button', {
+					'type': 'button',
 					'class': 'zfttr-btn ' + (o.blocked ? '' : 'zfttr-btn-danger'),
 					'click': function() {
-						if (!o.blocked && !window.confirm('确认手工隔离从光猫 [' + (o.alias || o.sn) + ']？该节点发光器将被 PLOAM 关断。'))
+						var doToggle = function() {
+							self.busy = true;
+							return api.oltAction({
+								cmd: o.blocked ? 'unisolate_onu' : 'isolate_onu',
+								onu_id: o.onu_id
+							}).then(function(res) {
+								if (res && res.ok === false) {
+									self.busy = false;
+									return res;
+								}
+								return api.getDashboard().then(function(d) {
+									self.busy = false;
+									dom.content(container, self.renderContent(d, container));
+									return res;
+								});
+							}).catch(function(err) {
+								self.busy = false;
+								throw err;
+							});
+						};
+						if (!o.blocked) {
+							api.confirmModal('手工隔离从光猫', '确认手工隔离从光猫 [' + (o.alias || o.sn) + ']？该节点发光器将被 PLOAM 关断。', '确认隔离', doToggle);
 							return;
-						self.busy = true;
-						api.oltAction({
-							cmd: o.blocked ? 'unisolate_onu' : 'isolate_onu',
-							onu_id: o.onu_id
-						}).then(function() {
-							return api.getDashboard();
-						}).then(function(d) {
-							self.busy = false;
-							dom.content(container, self.renderContent(d, container));
-						}).catch(function() { self.busy = false; });
+						}
+						doToggle();
 					}
 				}, o.blocked ? '解除隔离' : '手工隔离') : '-')
 			]);

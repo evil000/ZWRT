@@ -477,6 +477,82 @@ body.dark .zmesh-modal {
 	padding: 3px 9px;
 }
 
+.zmesh-port-strip {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	align-items: center;
+	margin: 2px 0;
+}
+
+.zmesh-port-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	border-radius: 7px;
+	padding: 3px 8px;
+	font-size: 11.5px;
+	font-family: var(--zmesh-mono);
+	border: 1px solid var(--zmesh-border-strong);
+	background: var(--zmesh-surface);
+	color: var(--zmesh-text);
+}
+
+.zmesh-port-chip-up {
+	border-color: var(--zmesh-ok);
+	background: var(--zmesh-ok-soft);
+}
+
+.zmesh-port-chip-down {
+	opacity: 0.65;
+	border-style: dashed;
+	color: var(--zmesh-muted);
+}
+
+.zmesh-port-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: var(--zmesh-muted);
+	flex: 0 0 auto;
+}
+
+.zmesh-port-chip-up .zmesh-port-dot {
+	background: var(--zmesh-ok);
+}
+
+.zmesh-port-role {
+	font-size: 10px;
+	font-weight: 700;
+	padding: 0 4px;
+	border-radius: 4px;
+	background: var(--zmesh-accent-soft);
+	color: var(--zmesh-accent);
+}
+
+.zmesh-filter-tabs {
+	display: inline-flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.zmesh-filter-tab {
+	border: 1px solid var(--zmesh-border-strong);
+	background: var(--zmesh-surface-alt);
+	color: var(--zmesh-text);
+	border-radius: 999px;
+	padding: 4px 11px;
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+}
+
+.zmesh-filter-tab.is-active {
+	background: var(--zmesh-accent);
+	border-color: var(--zmesh-accent);
+	color: #ffffff;
+}
+
 @media (max-width: 640px) {
 	.zmesh-card {
 		padding: 14px;
