@@ -329,7 +329,7 @@ emit_rule_cb() {
 	if [ "$action" = "return" ]; then
 		line="$line $DIRECT_VERDICT"
 	elif [ "$action" = "accept" ] && [ "$USE_CT_FASTPATH" = "1" ]; then
-		line="$line ct mark set ct mark & 0xfffcffff | 0x00010000 accept"
+		line="$line goto FP_MARK_DIRECT"
 	elif [ "$action" = "proxy" ]; then
 		line="$line $PROXY_VERDICT"
 	else
@@ -450,9 +450,25 @@ if [ "$FP_IPV6_DIVERT" = "1" ]; then
 fi
 
 DIRECT_VERDICT="return"
-[ "$USE_CT_FASTPATH" = "1" ] && DIRECT_VERDICT="ct mark set ct mark & 0xfffcffff | 0x00010000 return"
 PROXY_VERDICT="meta mark set $TRAFFIC_MARK accept"
-[ "$USE_CT_FASTPATH" = "1" ] && PROXY_VERDICT="ct mark set ct mark & 0xfffcffff | 0x00020000 meta mark set $TRAFFIC_MARK accept"
+if [ "$USE_CT_FASTPATH" = "1" ]; then
+	DIRECT_VERDICT="goto FP_MARK_DIRECT"
+	PROXY_VERDICT="goto FP_MARK_PROXY"
+	# Isolate ct mark writes in dedicated helper chains so asymmetric sidecar packets
+	# in ct state invalid (ct == NULL) never NFT_BREAK before meta mark / accept executes.
+	cat >> "$OUTPUT_FILE" << EOF
+    chain FP_MARK_DIRECT {
+        ct state { new, established, related } ct mark set ct mark & 0xfffcffff | 0x00010000
+        accept
+    }
+
+    chain FP_MARK_PROXY {
+        ct state { new, established, related } ct mark set ct mark & 0xfffcffff | 0x00020000
+        meta mark set $TRAFFIC_MARK accept
+    }
+
+EOF
+fi
 
 # Protocol sub-chains (retained exact names LAN_MARKFLOW_TCP / LAN_MARKFLOW_UDP)
 if [ "$TCP_ENABLED" = "1" ]; then

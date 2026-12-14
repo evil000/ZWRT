@@ -243,7 +243,7 @@ function ensureCss() {
 	var link = document.createElement('link');
 	link.id = CSS_ID;
 	link.rel = 'stylesheet';
-	link.href = L.resource('zte-mesh/zte-mesh.css') + '?v=2.2.0';
+	link.href = L.resource('zte-mesh/zte-mesh.css') + '?v=2.2.0-r3';
 	document.head.appendChild(link);
 }
 
@@ -599,7 +599,11 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 				} else {
 					var spd = formatSpeedShort(n.link_tx_mbps || n.link_rx_mbps);
 					if (n.backhaul_type === 'wired') {
-						linkMeta = (n.backhaul_port ? (n.backhaul_port + ' 有线') : '有线回程') + (spd ? (' · ' + spd) : '');
+						if (n.link_port_shared && !spd) {
+							linkMeta = n.backhaul_port ? ('经 ' + n.backhaul_port + ' 有线') : '有线回程';
+						} else {
+							linkMeta = (n.backhaul_port ? (n.backhaul_port + ' 有线') : '有线回程') + (spd ? (' · ' + spd) : '');
+						}
 					} else {
 						linkMeta = st.label + (spd ? (' · ' + spd) : '');
 						if (n.link_rssi_dbm !== null && n.link_rssi_dbm !== undefined && isFinite(Number(n.link_rssi_dbm)))
@@ -631,20 +635,23 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 			}, [ linkMeta ]));
 		} else {
 			var isWiredCli = (c.kind === 'client' && c.client.conn_type === 'wired');
-			var cliColor = isWiredCli ? 'var(--zmesh-ok)' : 'var(--zmesh-accent)';
+			var isLanCli = (c.kind === 'client' && c.client.conn_type === 'lan');
+			var cliColor = isWiredCli ? 'var(--zmesh-ok)' : (isLanCli ? 'var(--zmesh-muted)' : 'var(--zmesh-accent)');
 			svg.appendChild(svgEl('path', {
 				d: 'M ' + x1 + ' ' + y1 + ' C ' + mx + ' ' + y1 + ', ' + mx + ' ' + y2 + ', ' + x2 + ' ' + y2,
 				fill: 'none',
 				stroke: cliColor,
-				'stroke-opacity': '0.55',
+				'stroke-opacity': isLanCli ? '0.45' : '0.55',
 				'stroke-width': 1.5,
-				'stroke-dasharray': isWiredCli ? null : '4,3'
+				'stroke-dasharray': (isWiredCli || isLanCli) ? null : '4,3'
 			}));
 			if (c.kind === 'client') {
 				var cliSpd = formatSpeedShort(c.client.tx_mbps || c.client.rx_mbps);
 				var cliLbl = isWiredCli ?
 					((c.client.ifname || '有线') + (cliSpd ? (' · ' + cliSpd) : '')) :
-					((c.client.band ? (c.client.band + ' ') : 'Wi-Fi') + (c.client.signal !== null && c.client.signal !== undefined ? (' ' + c.client.signal + 'dBm') : (cliSpd ? (' · ' + cliSpd) : '')));
+					(isLanCli ?
+						(c.client.ifname ? ('经 ' + c.client.ifname) : '局域网') :
+						((c.client.band ? (c.client.band + ' ') : 'Wi-Fi') + (c.client.signal !== null && c.client.signal !== undefined ? (' ' + c.client.signal + 'dBm') : (cliSpd ? (' · ' + cliSpd) : ''))));
 				var cpW = Math.min(Math.max(60, x2 - x1 - 14), Math.max(54, approxTextPx(cliLbl, 10) + 14));
 				svg.appendChild(svgEl('rect', {
 					x: Math.round(mx - cpW / 2),
@@ -677,8 +684,9 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 			var isOnline = isRoot || ((n.online !== false) && !n.blocked);
 			var stroke = isRoot ? 'var(--zmesh-accent)' : backhaulStyle(n, isOnline).color;
 			var cliList = Array.isArray(n.clients) ? n.clients : [];
-			var wifiCnt = cliList.filter(function(c) { return c.conn_type !== 'wired'; }).length;
-			var wiredCnt = cliList.length - wifiCnt;
+			var wifiCnt = cliList.filter(function(c) { return c.conn_type !== 'wired' && c.conn_type !== 'lan'; }).length;
+			var lanCnt = cliList.filter(function(c) { return c.conn_type === 'lan'; }).length;
+			var wiredCnt = cliList.length - wifiCnt - lanCnt;
 			var titlePrefix = isRoot ? (n.role === 'master' ? '[主控AC] ' : '[主路由] ') : (isOnline ? '' : '[离线] ');
 			var titleStr = truncPx(titlePrefix + (n.alias || n.hostname || n.node_id), 182, 13);
 			var oemRealName = (n.proto && isOemStockProto(n.proto)) ?
@@ -697,9 +705,9 @@ function renderMeshTopologySvg(nodes, onSelectNode) {
 					var upUnis = (n.fttr_unis || []).filter(function(u) { return !!u.link; }).length;
 					bottomText = (n.optical_health ? n.optical_health.label : '光路在线') + ' · UNI在线: ' + upUnis;
 				} else if (n.role === 'master') {
-					bottomText = cliList.length ? ('纯主控AC · 下挂终端 ' + cliList.length + ' 台') : '纯主控下发模式 (本机无线独立)';
-				} else if (wifiCnt > 0 && wiredCnt > 0) {
-					bottomText = '无线 ' + wifiCnt + ' 台 · 有线 ' + wiredCnt + ' 台';
+					bottomText = cliList.length ? ('纯主控AC · 局域网终端 ' + cliList.length + ' 台') : '纯主控下发模式 (本机无线独立)';
+				} else if (wifiCnt > 0 && (wiredCnt + lanCnt) > 0) {
+					bottomText = '无线 ' + wifiCnt + ' 台 · ' + (lanCnt > 0 ? '局域网 ' : '有线 ') + (wiredCnt + lanCnt) + ' 台';
 				} else {
 					bottomText = '关联终端: ' + cliList.length + ' 台';
 				}

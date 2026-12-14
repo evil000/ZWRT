@@ -2974,6 +2974,13 @@ td > .ifacebadge,
 /* 去掉 checkbox �?radio 的背景和边框 */
 input[type="checkbox"],
 input[type="radio"] {
+	width: 1.05rem;
+	height: 1.05rem;
+	min-height: 0;
+	line-height: normal;
+	padding: 0;
+	vertical-align: middle;
+	accent-color: var(--active_color);
 	background: transparent !important;
 	background-color: transparent !important;
 	border: none !important;

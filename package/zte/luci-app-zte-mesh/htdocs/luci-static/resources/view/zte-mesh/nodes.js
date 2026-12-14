@@ -200,7 +200,7 @@ return view.extend({
 				detailLine = '纯有线主控 AC 模式（本机无线不纳入 Mesh 覆写）';
 			} else if (isExtAp && (!n.radios || !n.radios.length)) {
 				detailLine = '通用 L2 识别纳管 · 协议扩展接口已预留' +
-					(n.backhaul_port ? ('（上联 ' + n.backhaul_port + ' · NPU 0x0b 漫游快转）') : '（NPU 0x0b 漫游快转）');
+					(n.backhaul_port ? ('（' + (n.link_port_shared ? '经 ' : '上联 ') + n.backhaul_port + (n.link_port_shared ? ' 共享口' : '') + ' · NPU 0x0b 漫游快转）') : '（NPU 0x0b 漫游快转）');
 			} else {
 				detailLine = (n.radios || []).map(function(r) {
 					var bTag = (r.subband === '5gh') ? '5G-H' : ((r.subband === '5gl') ? '5G-L' : String(r.band || '2g').toUpperCase());

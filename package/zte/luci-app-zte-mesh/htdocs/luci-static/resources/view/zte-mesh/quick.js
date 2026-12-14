@@ -86,7 +86,7 @@ return view.extend({
 				E('label', {}, '5G-High 高频 Wi-Fi 密码'),
 				E('div', { 'style': 'display:flex;flex-direction:column;gap:6px;' }, [
 					key5ghInput,
-					E('label', { 'style': 'font-size:12px;color:var(--zmesh-muted);' }, [ showPwd5gh, ' 显示明文密码' ])
+					E('label', { 'style': 'font-size:12px;color:var(--zmesh-muted);display:inline-flex;align-items:center;gap:6px;cursor:pointer;' }, [ showPwd5gh, '显示明文密码' ])
 				])
 			]),
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '5G-High 安全加密方式'), enc5ghSel ])
@@ -100,7 +100,7 @@ return view.extend({
 				E('label', {}, '5G Wi-Fi 密码'),
 				E('div', { 'style': 'display:flex;flex-direction:column;gap:6px;' }, [
 					key5gInput,
-					E('label', { 'style': 'font-size:12px;color:var(--zmesh-muted);' }, [ showPwd5g, ' 显示明文密码' ])
+					E('label', { 'style': 'font-size:12px;color:var(--zmesh-muted);display:inline-flex;align-items:center;gap:6px;cursor:pointer;' }, [ showPwd5g, '显示明文密码' ])
 				])
 			]),
 			E('div', { 'class': 'zmesh-row' }, [ E('label', {}, '5G 安全加密方式'), enc5gSel ]),
@@ -348,7 +348,7 @@ return view.extend({
 						keyLabel,
 						E('div', { 'style': 'display:flex;flex-direction:column;gap:6px;' }, [
 							keyInput,
-							E('label', { 'style': 'font-size:12px;color:var(--zmesh-muted);' }, [ showPwd, ' 显示明文密码' ])
+							E('label', { 'style': 'font-size:12px;color:var(--zmesh-muted);display:inline-flex;align-items:center;gap:6px;cursor:pointer;' }, [ showPwd, '显示明文密码' ])
 						])
 					]),
 					E('div', { 'class': 'zmesh-row' }, [ encLabel, encSel ]),

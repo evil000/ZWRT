@@ -2173,6 +2173,11 @@ function sync_i1905_child_overrides(force) {
 		const nid = lc('' + p.node_id);
 		if (state.peers[nid])
 			continue;
+		const enr = state.cfg.enrolled?.[nid];
+		const is_enrolled_1905 = (p.wsc_provisioned || p.is_enrolled ||
+			(enr != null && enr.proto != 'ext-ap' && enr.proto != 'xiaomi-mimesh'));
+		if (!is_enrolled_1905)
+			continue;
 
 		const ov = state.cfg.overrides[nid] || {};
 		const sig = sprintf('%s|%s|%s|%s|%d|%s|%J',
@@ -2238,7 +2243,7 @@ function ipv4_slash24_prefix(ip) {
 
 function clean_text_simple(v) {
 	const s = trim('' + (v || ''));
-	return replace(s, /[\x00-\x1f\x7f]/g, '');
+	return replace(s, /[[:cntrl:]]/g, '');
 }
 
 function read_lan_host_meta(ctrl_ip) {
@@ -2505,6 +2510,20 @@ function assemble_topology_snapshot() {
 	const discovered_neighbors = [];
 	const rogue_dhcp_alerts = [];
 	const seen_disc_mac = {};
+	const seen_disc_list = [];
+	const is_seen_disc = (m) => {
+		if (seen_disc_mac[m])
+			return true;
+		for (let sm in seen_disc_list) {
+			if (is_same_device_mac(sm, m))
+				return true;
+		}
+		return false;
+	};
+	const mark_seen_disc = (m) => {
+		seen_disc_mac[m] = true;
+		push(seen_disc_list, m);
+	};
 	const now = mono_time();
 
 	for (let id, peer in state.peers) {
@@ -2558,8 +2577,10 @@ function assemble_topology_snapshot() {
 
 	if (type(p1905?.peers) == 'array') {
 		for (let p in p1905.peers) {
-			/* Only treat enrolled, ZWRT, or actively-seen 1905 peers as mesh infra so stale entries never hide fresh LLDP neighbors */
-			if (!p.is_enrolled && !p.is_zwrt && (p.age_sec || 0) > 180)
+			/* Only treat enrolled or ZWRT 1905 peers as mesh infra; un-paired wired APs remain regular LAN / discovered neighbors */
+			const nid_p = lc('' + (p.node_id || ''));
+			const enr_p = state.cfg.enrolled?.[nid_p];
+			if (!p.is_enrolled && !p.wsc_provisioned && !p.is_zwrt && !enr_p)
 				continue;
 			add_mesh_mac(p.al_mac);
 			for (let bm in (p.bssids || []))
@@ -2626,18 +2647,21 @@ function assemble_topology_snapshot() {
 		return null;
 	};
 
-	const port_mesh_owner = {};
+	const port_node_count = {};
 	for (let n in nodes) {
 		if (n.role == 'agent') {
 			const pmac = lc('' + (n.br_mac || n.al_mac || ''));
 			const ps = resolve_wired_port_speed(pmac, n.rx_ifname || '');
 			if (length(ps.port) && !is_wireless_bridge_port(ps.port)) {
+				const peer_self_spd = +(n.link_tx_mbps || 0);
 				n.backhaul_type = (ps.port == 'fttr0') ? 'fttr' : 'wired';
 				n.backhaul_port = ps.port;
+				n.host_port_mbps = ps.speed;
 				n.link_rssi_dbm = null;
-				n.link_tx_mbps = ps.speed;
-				n.link_rx_mbps = ps.speed;
-				port_mesh_owner[ps.port] = (port_mesh_owner[ps.port] == null) ? n : 'multi';
+				n.link_tx_mbps = (peer_self_spd > 0 && peer_self_spd < ps.speed) ? peer_self_spd : ps.speed;
+				n.link_rx_mbps = n.link_tx_mbps;
+				n.peer_reported_wired_mbps = (peer_self_spd > 0) ? peer_self_spd : 0;
+				port_node_count[ps.port] = (port_node_count[ps.port] || 0) + 1;
 			}
 		}
 		for (let c in (n.clients || [])) {
@@ -2674,8 +2698,9 @@ function assemble_topology_snapshot() {
 			const raw_in_lan = length(ctrl_pfx) ? (ipv4_slash24_prefix(raw_ip) == ctrl_pfx) : length(raw_ip) > 0;
 			const resolved_ip = raw_in_lan ? raw_ip : (length(lease_ip) ? lease_ip : (length(raw_ip) ? raw_ip : 'L2-1905'));
 
-			if (!p.is_zwrt && (p.wsc_provisioned || p.is_enrolled || enr != null ||
-					   p.is_zte_oem || p.vendor == 'TP-Link' || p.vendor == 'EasyMesh-WFA')) {
+			const is_enrolled_1905 = (p.wsc_provisioned || p.is_enrolled ||
+						  (enr != null && enr.proto != 'ext-ap' && enr.proto != 'xiaomi-mimesh'));
+			if (!p.is_zwrt && is_enrolled_1905) {
 				const eff_rx_if = (length(p.rx_ifname || '') && p.rx_ifname != 'br-lan') ?
 						  p.rx_ifname : (lldp_m?.rx_ifname || p.rx_ifname || 'br-lan');
 				const ps = resolve_wired_port_speed(mac_lc, eff_rx_if);
@@ -2786,32 +2811,43 @@ function assemble_topology_snapshot() {
 					driver: proto_tag,
 					backhaul_type: bh_type,
 					parent_node_id: state.node_id,
+					host_port_mbps: is_wds_bh ? 0 : ps.speed,
 					link_rssi_dbm: is_wds_bh ? (bh_sta?.signal ?? -58) : null,
 					link_tx_mbps: is_wds_bh ? (bh_sta?.tx_mbps || 1201) : ps.speed,
 					link_rx_mbps: is_wds_bh ? (bh_sta?.rx_mbps || 1201) : ps.speed,
 					light_state: lstate,
 					wsc_stage: +(p.wsc_stage || 0),
 					tx_status: p.wsc_provisioned ? 'synced' : (is_online ? 'discovered' : 'offline'),
-					radios: [
+					radios: (p.wsc_provisioned || length(p.radios || []) > 0) ? [
 						{ section: 'radio2g', driver: proto_tag, band: '2g', subband: '2g', channel: live_ch['2g'] || ov.band_2g_channel || 'auto', htmode: 'HE40', txpower: live_pwr['2g'] || +(ov.band_2g_txpower || 20), disabled: false, supported_channels: [ 'auto', '1', '6', '11' ], supported_htmodes: [ 'HE40', 'HT40' ] },
 						{ section: 'radio5g', driver: proto_tag, band: '5g', subband: '5g', channel: live_ch['5g'] || ov.band_5g_channel || 'auto', htmode: 'HE160', txpower: live_pwr['5g'] || +(ov.band_5g_txpower || 20), disabled: false, supported_channels: [ 'auto', '36', '44', '52', '149', '157' ], supported_htmodes: [ 'HE80', 'HE160' ] }
-					],
+					] : [],
 					clients: clis
 				};
 				if (length(ps.port) && !is_wds_bh)
-					port_mesh_owner[ps.port] = (port_mesh_owner[ps.port] == null) ? node_obj : 'multi';
+					port_node_count[ps.port] = (port_node_count[ps.port] || 0) + 1;
 				push(nodes, node_obj);
 				seen_ids[nid] = true;
-			} else if (is_online) {
-				seen_disc_mac[mac_lc] = true;
+			} else if (is_online && enr == null && !is_seen_disc(mac_lc)) {
+				mark_seen_disc(mac_lc);
+				const disc_port = resolve_fdb_port_any(mac_lc) ||
+						  ((length(lldp_m?.rx_ifname || '') && lldp_m.rx_ifname != 'br-lan') ? lldp_m.rx_ifname : '') ||
+						  p.rx_ifname || 'br-lan';
+				const is_tp_disc = (p.vendor == 'TP-Link');
+				const disc_hint = is_tp_disc ?
+					'检测到未配对的 TP-Link 路由器 / 有线中继：可继续作为普通 AP 使用；如需识别其 Wi-Fi 终端与统一漫游，请重置后开启配对并按机身“易展”键直连，或点右侧“纳入拓扑”仅作 L2 节点展示' :
+					(p.is_zte_oem ?
+						'检测到未配对的中兴原厂 Mesh 路由器：可开启配对后按机身 Mesh/WPS 键直连，或点右侧“纳入拓扑”' :
+						'检测到未配对的 IEEE 1905.1 路由器 / 有线中继：可开启配对后按 WPS/Mesh 键直连，或点右侧“纳入拓扑”');
 				push(discovered_neighbors, {
 					al_mac: p.al_mac,
 					vendor: p.vendor,
 					proto: '1905',
-					rx_ifname: lldp_m?.rx_ifname || p.rx_ifname || 'br-lan',
+					rx_ifname: disc_port,
 					model: (length(lldp_m?.sys_name || '') && (!length(p.model || '') || p.model == 'IEEE 1905.1 Device')) ? lldp_m.sys_name : p.model,
 					ip: resolved_ip != 'L2-1905' ? resolved_ip : p.ip,
-					age_sec: p.age_sec
+					age_sec: p.age_sec,
+					hint: disc_hint
 				});
 			}
 		}
@@ -2853,6 +2889,7 @@ function assemble_topology_snapshot() {
 			driver: 'ext-ap',
 			backhaul_type: (ps.port == 'fttr0') ? 'fttr' : (is_wds_bh ? 'wds' : 'wired'),
 			parent_node_id: state.node_id,
+			host_port_mbps: is_wds_bh ? 0 : ps.speed,
 			link_rssi_dbm: is_wds_bh ? (bh_sta?.signal ?? -58) : null,
 			link_tx_mbps: is_wds_bh ? (bh_sta?.tx_mbps || 1201) : ps.speed,
 			link_rx_mbps: is_wds_bh ? (bh_sta?.rx_mbps || 1201) : ps.speed,
@@ -2862,7 +2899,7 @@ function assemble_topology_snapshot() {
 			clients: []
 		};
 		if (length(ps.port) && !is_wds_bh)
-			port_mesh_owner[ps.port] = (port_mesh_owner[ps.port] == null) ? ext_node : 'multi';
+			port_node_count[ps.port] = (port_node_count[ps.port] || 0) + 1;
 		push(nodes, ext_node);
 		seen_ids[nid] = true;
 	}
@@ -2870,11 +2907,11 @@ function assemble_topology_snapshot() {
 	/* Include un-enrolled LLDP AP/Router neighbors in discovered_neighbors (S2-PRE-13) */
 	for (let ln in lldp_list) {
 		const cm = lc('' + (ln.chassis_mac || ''));
-		if (!length(cm) || seen_disc_mac[cm] || is_mesh_infra_mac(cm))
+		if (!length(cm) || is_seen_disc(cm) || is_mesh_infra_mac(cm))
 			continue;
 		if (!ln.is_ap && !ln.is_router && ln.vendor == 'Generic-1905')
 			continue;
-		seen_disc_mac[cm] = true;
+		mark_seen_disc(cm);
 		const hm = resolve_lan_meta_any(cm);
 		const vnd = (ln.vendor && ln.vendor != 'Generic-1905') ? ln.vendor : l2_gen.classify_oui(cm);
 		push(discovered_neighbors, {
@@ -2915,8 +2952,8 @@ function assemble_topology_snapshot() {
 				age_sec: rd.age_sec || 0,
 				hint: hint
 			});
-			if (!seen_disc_mac[cm] && !is_mesh_infra_mac(cm)) {
-				seen_disc_mac[cm] = true;
+			if (!is_seen_disc(cm) && !is_mesh_infra_mac(cm)) {
+				mark_seen_disc(cm);
 				push(discovered_neighbors, {
 					al_mac: cm,
 					vendor: vnd,
@@ -2937,7 +2974,7 @@ function assemble_topology_snapshot() {
 			continue;
 		for (let m in macs) {
 			const cm = lc('' + m);
-			if (!length(cm) || seen_disc_mac[cm] || is_mesh_infra_mac(cm))
+			if (!length(cm) || is_seen_disc(cm) || is_mesh_infra_mac(cm))
 				continue;
 			const hm = lan_meta[cm];
 			const hname = '' + (hm?.hostname || '');
@@ -2950,7 +2987,7 @@ function assemble_topology_snapshot() {
 					 (match(hname, /^(HUAWEI-|HONOR-)/i) ? 'Huawei' :
 					  (match(hname, /^(RT-|ZenWiFi)/i) ? 'ASUS' :
 					   (match(hname, /^(MiWiFi-|XiaoQiang|Redmi-|Xiaomi-)/i) ? 'Xiaomi' : 'OEM'))));
-			seen_disc_mac[cm] = true;
+			mark_seen_disc(cm);
 			push(discovered_neighbors, {
 				al_mac: cm,
 				vendor: eff_vnd,
@@ -2966,19 +3003,83 @@ function assemble_topology_snapshot() {
 		}
 	}
 
-	/* Correlate wired/downstream devices learned on bridge ports to their Mesh node or root */
+	/*
+	 * Correlate bridge FDB hosts honestly:
+	 * 1) Never kidnap un-claimed FDB MACs on a shared LAN port (e.g. behind a switch
+	 *    or unmanaged wired AP) onto a child node — child nodes only own clients they
+	 *    explicitly report via ZWRT/1905 protocols; all remaining L2 FDB hosts stay
+	 *    attached to root_node on their observed bridge port.
+	 * 2) Only report physical port speed & 'wired' when a port has a single distinct
+	 *    point-to-point device (no switch/AP sharing); on shared ports mark 'lan' with
+	 *    speed 0 so clients behind switches/APs never show bogus '有线下挂 · 2.5G'.
+	 */
 	const global_seen_cli = {};
 	for (let n in nodes) {
 		for (let c in (n.clients || []))
 			global_seen_cli[lc('' + (c.mac || ''))] = true;
 	}
+
+	const count_distinct_macs = (mac_list) => {
+		const uniq = [];
+		for (let m in (mac_list || [])) {
+			const cm = lc('' + m);
+			if (!length(cm))
+				continue;
+			let dup = false;
+			for (let u in uniq) {
+				if (is_same_device_mac(u, cm)) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup)
+				push(uniq, cm);
+		}
+		return length(uniq);
+	};
+
+	/* Detect whether each wired child node shares its uplink port with foreign FDB MACs */
+	for (let n in nodes) {
+		if (n.role != 'agent' || n.backhaul_type != 'wired' || !length(n.backhaul_port || ''))
+			continue;
+		const bp = n.backhaul_port;
+		const pmacs = fdb_info.port_to_macs[bp] || [];
+		const nmac = lc('' + (n.br_mac || n.al_mac || ''));
+		const own_cli = {};
+		for (let c in (n.clients || []))
+			own_cli[lc('' + (c.mac || ''))] = true;
+		let has_foreign = ((port_node_count[bp] || 0) > 1);
+		if (!has_foreign) {
+			for (let m in pmacs) {
+				const cm = lc('' + m);
+				if (!length(cm) || own_cli[cm] || (length(nmac) && is_same_device_mac(cm, nmac)))
+					continue;
+				has_foreign = true;
+				break;
+			}
+		}
+		if (has_foreign) {
+			n.link_port_shared = true;
+			/* For ZWRT agents that reported their own local uplink speed, keep it; otherwise don't lie using master's switch port speed */
+			if (n.proto == 'zwrt' && +(n.peer_reported_wired_mbps || 0) > 0) {
+				n.link_tx_mbps = +n.peer_reported_wired_mbps;
+				n.link_rx_mbps = +n.peer_reported_wired_mbps;
+			} else {
+				n.link_tx_mbps = 0;
+				n.link_rx_mbps = 0;
+			}
+		} else {
+			n.link_port_shared = false;
+		}
+	}
+
 	const root_node = nodes[0];
 	for (let port, macs in fdb_info.port_to_macs) {
-		const owner = port_mesh_owner[port];
-		const target_node = (type(owner) == 'object') ? owner : root_node;
-		if (!target_node)
+		if (!root_node || is_wireless_bridge_port(port))
 			continue;
 		const pspd = fdb_info.port_speed[port]?.speed || 0;
+		const distinct_cnt = count_distinct_macs(macs);
+		const is_shared_port = (distinct_cnt > 1) || ((port_node_count[port] || 0) > 0);
 		for (let m in macs) {
 			const cm = lc('' + m);
 			if (global_seen_cli[cm] || is_mesh_infra_mac(cm))
@@ -2987,15 +3088,17 @@ function assemble_topology_snapshot() {
 			if (!hm || (!hm.ip && !hm.hostname))
 				continue;
 			global_seen_cli[cm] = true;
-			push(target_node.clients, {
+			push(root_node.clients, {
 				mac: cm,
 				ip: hm.ip || '',
 				hostname: hm.hostname || '',
-				conn_type: 'wired',
-				ifname: (type(owner) == 'object') ? '有线下挂' : port,
+				conn_type: is_shared_port ? 'lan' : 'wired',
+				ifname: port,
+				shared_port: is_shared_port,
+				port_speed_mbps: pspd,
 				signal: null,
-				tx_mbps: pspd,
-				rx_mbps: pspd
+				tx_mbps: is_shared_port ? 0 : pspd,
+				rx_mbps: is_shared_port ? 0 : pspd
 			});
 		}
 	}

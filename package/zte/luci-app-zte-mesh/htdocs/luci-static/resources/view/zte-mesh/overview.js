@@ -122,8 +122,15 @@ return view.extend({
 				var sig = (c.signal !== null && c.signal !== undefined) ? (c.signal + ' dBm') : '-';
 				var spd = api.formatSpeedShort(c.tx_mbps || c.rx_mbps);
 				var rate = (c.conn_type === 'wired') ?
-					(spd ? ('有线 ' + spd) : '有线接入') :
-					((c.tx_mbps || c.rx_mbps) ? ('↑' + (c.tx_mbps || 0) + ' / ↓' + (c.rx_mbps || 0) + ' Mbps') : 'IEEE 1905.1 上报');
+					(spd ? ('有线直连 ' + spd) : '有线接入') :
+					((c.conn_type === 'lan') ?
+						'共享口 (速率/介质未知)' :
+						((c.tx_mbps || c.rx_mbps) ? ('↑' + (c.tx_mbps || 0) + ' / ↓' + (c.rx_mbps || 0) + ' Mbps') : 'IEEE 1905.1 上报'));
+				var connDesc = (c.conn_type === 'wired') ?
+					('有线直连 · ' + (c.ifname || '-')) :
+					((c.conn_type === 'lan') ?
+						('局域网 · 经 ' + (c.ifname || 'br-lan') + ' (交换机/AP)') :
+						((c.band ? (c.band + ' · ') : '') + (c.ifname || 'Wi-Fi')));
 				var hostCell = E('span', { 'style': 'display:inline-flex;align-items:center;gap:4px;' }, [
 					E('span', {}, c.hostname || c.ip || c.mac || '-')
 				]);
@@ -132,7 +139,7 @@ return view.extend({
 					E('td', {}, hostCell),
 					E('td', { 'style': 'font-family:var(--zmesh-mono);' }, c.ip || '-'),
 					E('td', { 'style': 'font-family:var(--zmesh-mono);' }, c.mac || '-'),
-					E('td', {}, (c.conn_type === 'wired') ? ('有线 · ' + (c.ifname || '-')) : ((c.band ? (c.band + ' · ') : '') + (c.ifname || 'Wi-Fi'))),
+					E('td', {}, connDesc),
 					E('td', {}, sig),
 					E('td', {}, rate)
 				]);
@@ -156,7 +163,7 @@ return view.extend({
 		}
 
 		var isOemStock = api.isOemStockProto(node.proto);
-		var isTpStockRe = (node.role === 'agent' && (node.proto === 'tplink-easymesh' || (isOemStock && node.vendor === 'TP-Link')));
+		var isTpStockRe = (node.role === 'agent' && node.proto === 'tplink-easymesh');
 		var isRemovable = (node.role === 'agent' || !!node.is_fttr_onu);
 		var nodeUrl = (!node.is_fttr_onu && node.role === 'agent' && !isTpStockRe) ? api.formatHostUrl(node.ip, isOemStock ? '/' : '/cgi-bin/luci/') : '';
 		var delBtn = isRemovable ? E('button', {
@@ -468,8 +475,8 @@ return view.extend({
 			neighbors.length ? E('div', { 'class': 'zmesh-card' }, [
 				E('div', { 'class': 'zmesh-head' }, [
 					E('div', {}, [
-						E('h3', { 'class': 'zmesh-title' }, '局域网已发现待纳管原厂路由器 / 通用 L2 邻居设备'),
-						E('div', { 'class': 'zmesh-sub' }, 'TP-Link 易展与中兴/ZWRT 设备可开启配对后按机身键免后台直连；其余品牌通过通用 L2 识别（协议插件接口已预留），切 AP 模式后可一键纳入拓扑')
+						E('h3', { 'class': 'zmesh-title' }, '局域网已发现待纳管原厂路由器 / 普通有线 AP'),
+						E('div', { 'class': 'zmesh-sub' }, '未配对的有线中继/普通 AP 仅列于此，不干扰 Mesh 拓扑；支持易展/Mesh 的设备可开启配对后按机身键直连以获取无线终端与漫游管理，或点右侧“纳入拓扑”作通用 L2 节点展示')
 					])
 				]),
 				E('div', { 'class': 'zmesh-table-wrap' }, [
@@ -499,14 +506,9 @@ return view.extend({
 								]),
 								E('td', { 'style': 'font-family:var(--zmesh-mono);' }, nb.al_mac || '-'),
 								E('td', { 'style': 'font-family:var(--zmesh-mono);' },
-									(nb.ip && nb.ip.indexOf('.') !== -1) ? (
-										(nb.vendor === 'TP-Link') ?
-											E('span', { 'title': 'TP-Link 易展子路由组网后原厂固件默认禁用独立 Web 管理页（访问会返回 HTTP 403）' }, [
-												nb.ip,
-												E('div', { 'style': 'font-size:11px;opacity:.72;font-family:inherit;margin-top:2px;' }, '原厂子路由默认禁用独立 Web (403)')
-											]) :
-											E('a', { 'href': 'http://' + nb.ip + '/', 'target': '_blank', 'rel': 'noopener' }, nb.ip)
-									) : (nb.ip || '-')),
+									(nb.ip && nb.ip.indexOf('.') !== -1) ?
+										E('a', { 'href': 'http://' + nb.ip + '/', 'target': '_blank', 'rel': 'noopener' }, nb.ip) :
+										(nb.ip || '-')),
 								E('td', {}, canAdopt ? E('button', {
 									'class': 'zmesh-btn zmesh-btn-primary',
 									'style': 'padding:4px 10px;font-size:12px;',

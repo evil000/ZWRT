@@ -351,24 +351,61 @@ body.dark .zmesh-modal {
 	align-items: center;
 }
 
-.zmesh-input,
-.zmesh-select {
+.zmesh-root .zmesh-input,
+.zmesh-root .zmesh-select,
+.zmesh-modal .zmesh-input,
+.zmesh-modal .zmesh-select {
 	width: 100%;
+	max-width: 100%;
 	box-sizing: border-box;
+	height: 36px;
 	min-height: 34px;
+	line-height: 1.4;
+	margin: 0;
 	border-radius: var(--zmesh-radius-sm);
 	border: 1px solid var(--zmesh-border-strong);
-	background: var(--zmesh-surface);
+	background-color: var(--zmesh-surface);
+	background-image: none;
 	color: var(--zmesh-text);
 	font-size: 13px;
-	padding: 6px 10px;
+	padding: 6px 10px !important;
 }
 
-.zmesh-input-sm,
-.zmesh-select-sm {
+.zmesh-root .zmesh-select,
+.zmesh-modal .zmesh-select {
+	appearance: auto;
+	-webkit-appearance: menulist;
+	-moz-appearance: menulist;
+}
+
+.zmesh-root .zmesh-input-sm,
+.zmesh-root .zmesh-select-sm,
+.zmesh-modal .zmesh-input-sm,
+.zmesh-modal .zmesh-select-sm {
+	height: 30px;
 	min-height: 30px;
 	font-size: 12.5px;
-	padding: 4px 8px;
+	padding: 4px 8px !important;
+}
+
+.zmesh-root input[type="checkbox"],
+.zmesh-root input[type="radio"],
+.zmesh-modal input[type="checkbox"],
+.zmesh-modal input[type="radio"] {
+	width: 16px !important;
+	height: 16px !important;
+	min-width: 16px !important;
+	min-height: 16px !important;
+	max-width: 16px !important;
+	max-height: 16px !important;
+	line-height: normal !important;
+	padding: 0 !important;
+	margin: 0 !important;
+	flex: 0 0 auto;
+	justify-self: start;
+	vertical-align: middle;
+	accent-color: var(--zmesh-accent);
+	cursor: pointer;
 }
 
 .zmesh-table-wrap {
