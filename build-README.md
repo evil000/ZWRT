@@ -239,6 +239,10 @@ src-git lucky https://github.com/gdy666/luci-app-lucky.git
 再在 `packages` 填 `luci-app-lucky,luci-i18n-lucky-zh-cn`。
 第三方 feed 的代码会在构建时执行并进固件，只加你信任的源。
 
+> 每次编译都要带同一批插件时，别在表单里一遍遍敲：
+> 改 `sync-upstream.yml` 顶部的 `DEFAULT_PACKAGES` / `DEFAULT_EXTRA_FEEDS`，
+> 定时编译和同步编译都会用它们，见 [## 15.1 编译参数](#151-编译参数packages--extra_feeds)。
+
 > feed 名不能带连字符：`scripts/feeds` 的解析正则只接受 `\w+`（字母数字下划线），
 > 所以 `src-git zte-mesh …` 会被当成非法行，要写成 `src-git zte_mesh …`。
 
@@ -409,6 +413,7 @@ build.config / packages-*.txt
 | `无法得到合法的固件 revision` | 浅克隆导致 `getver.sh` 数不出提交数。核心已改 `fetch-depth: 0`；仍失败说明当前分支没有上游跟踪分支，检查 `git branch --set-upstream-to=origin/next` |
 | `version.buildinfo 不是合法 revision` | 同上，或构建时源码树被改动；`version.buildinfo` 必须与构建前算出的 revision 一致 |
 | LuCI 里看不到更新提示 | 先看 Release 里有没有 `zwrt-<机型>-r<rev>.bin`；再看路由器的 `/etc/config/fwupdate` 里 `repo` / `asset_match` 对不对；最后点一次「立即检查」 |
+| 同步工作流没触发任何编译 | 上游没新提交且 `force=false`（定时任务默认如此）→ 只同步不编译；手动 Run workflow 时 `force` 默认已改成 `true`，仍不编译就检查 `build` 是否为 false、`devices` 是否写错机型名 |
 | OOM / 超时 | `make_jobs` 设 2 或 3，减少插件，或用 self-hosted runner |
 
 ## 12. 历史审核记录（2026-12-01，run 46676727445）
@@ -594,9 +599,47 @@ GitHub 网页上的 **"Sync fork" 按钮只能手动点**，GitHub 没有官方�
 | 项 | 值 |
 |---|---|
 | 触发 | 每周一 UTC 20:00（北京时间周一 04:00）；也可以在 Actions 里手动 Run workflow |
-| 同步 | 拉 `upstream/next` → 没有新提交就直接结束 → 有新提交就 `git merge --no-ff upstream/next` 并推回 `next` |
-| 编译 | 合并成功后自动 dispatch 三个机型的 build 工作流，编译完自动发 Release |
-| 参数 | 手动运行时可选：编哪几台（`devices`）、上游没变也编（`force`）、只同步不编译（`build=false`） |
+| 同步 | 拉 `upstream/next` → 没有新提交就跳过合并 → 有新提交就 `git merge --no-ff upstream/next` 并推回 `next` |
+| 编译 | 合并成功（或 `force=true`）后自动 dispatch 选中的机型 build 工作流，编译完自动发 Release |
+| 参数 | 手动运行可选：编哪几台（`devices`）、上游没变也编（`force`，默认开）、只同步不编译（`build=false`）、插件与 feed（`packages` / `extra_feeds` / `make_jobs` / `extra_config`） |
+
+### 15.1 编译参数（packages / extra_feeds）
+
+**预设位置**：`.github/workflows/sync-upstream.yml` 顶部的 `env:`，两行：
+
+```yaml
+env:
+  DEFAULT_PACKAGES: "luci-app-ttyd,luci-app-openclash,luci-app-prism,luci-app-lumen,luci-app-zte-mesh,luci-app-flowproxy"
+  DEFAULT_EXTRA_FEEDS: ""
+```
+
+改这两行 = 改"以后每次编译都装什么"，定时任务和手动运行都按它来。
+
+**取值规则**（表单里填什么就用什么）：
+
+| 表单填的值 | 实际用的 |
+|---|---|
+| 留空 | 用 `DEFAULT_PACKAGES` / `DEFAULT_EXTRA_FEEDS`（定时任务只有这一条路） |
+| `none` | 明确不装额外插件 / 不加额外 feed（要"裸包"基线时用） |
+| 具体内容 | 用你填的 |
+
+**写法速查**（细节见 [## 6. 按需加插件](#6-按需加插件)）：
+
+- `packages`：逗号分隔、包名不带 `CONFIG_PACKAGE_` 前缀、`-包名` 表示取消默认包；
+- `extra_feeds`：每条 `src-git <feed名> <url>`，多条用 `;` 分隔；**feed 名只能用字母数字下划线**
+  （`src-git zte-mesh …` 是非法的，要写 `src-git zte_mesh …`）；可加 `^<sha>` 固定版本；
+- **三个机型共用同一份 `packages`**：某个包在某机型上不存在时，`make defconfig` 阶段会直接报错
+  并点名，不会悄悄漏装；机型差异用 `config/<机型>.config` 或单独编那台来处理；
+- 传进去的包最终会被盘点：Release 里有 `packages-installed.txt`（镜像里真正装了什么）、
+  `packages-requested.txt`（这次请求了什么）、`packages-missing.txt`（请求了但没有 → 构建失败）。
+
+**三条路怎么选**：
+
+| 场景 | 在哪设 |
+|---|---|
+| 定时编译 / 一键同步编译 | `sync-upstream.yml` 顶部 `DEFAULT_*` |
+| 临时编一次、参数不一样 | Actions → **Sync upstream and rebuild** → Run workflow 表单 |
+| 只编一台 | Actions → **Build ImmortalWrt (STAR SG350H)** 等 → Run workflow，填同样的 `packages` / `extra_feeds` |
 
 要点：
 
@@ -604,6 +647,7 @@ GitHub 网页上的 **"Sync fork" 按钮只能手动点**，GitHub 没有官方�
 - GitHub 的定时任务在仓库 60 天没有任何活动后会被自动停用；高峰期也可能延迟最多约 1 小时；
 - 用 `GITHUB_TOKEN` 推送**不会**触发仓库里其它 workflow（GitHub 的防递归机制），
   所以编译是脚本里显式 dispatch 的，不是靠 push 顺带触发；
+- 手动 Run workflow 默认 `force=true`：上游没新提交也会照编（想只同步不编译就把 `build` 改成 false）；
 - 合并冲突时 workflow 会失败并提示，需要本地 `git merge upstream/next` 手工解决；
 - 想关掉定时编译：删掉 `sync-upstream.yml` 里的 `schedule:` 段，或把 `build` 默认改成 `false`；
 - 等价的手动做法：网页 `/branches` 对 `next` 点 **Sync fork → Update branch**，

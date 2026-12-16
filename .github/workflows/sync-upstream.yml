@@ -3,7 +3,7 @@
 #
 # GitHub 网页上那个 "Sync fork" 按钮只能手动点，没有定时版。这里用定时任务做同样的事：
 #   1. 拉取 upstream/next
-#   2. 上游没有新提交 → 直接结束（不产生无意义的编译）
+#   2. 上游没有新提交 → 直接进入编译（手动运行时）或直接结束（定时运行时）
 #   3. 上游有新提交 → merge 进本仓库的 next 并推送
 #   4. 按需 dispatch 三个机型的 build 工作流（编译 + 发 Release）
 #
@@ -13,6 +13,7 @@
 #   - 定时任务跑在默认分支上，本仓库默认分支就是 next。
 #   - 定时任务在仓库 60 天没有任何活动后会被 GitHub 自动停用；
 #     高峰期也可能延迟最多约 1 小时。
+#   - 定时任务没有表单输入，编译参数一律取下面的 DEFAULT_PACKAGES / DEFAULT_EXTRA_FEEDS。
 #
 # 等价的另一种做法：直接调 GitHub 的 Sync fork 接口
 #   POST /repos/evil000/ZWRT/merge-upstream   {"branch": "next"}
@@ -26,7 +27,7 @@ on:
   workflow_dispatch:
     inputs:
       build:
-        description: "同步后是否自动编译三机型"
+        description: "同步后是否自动编译"
         type: boolean
         default: true
       devices:
@@ -34,9 +35,33 @@ on:
         type: string
         default: "zte_g7615av5,star_sg350h,zte_f7005mv3"
       force:
-        description: "上游没有新提交时也强制编译"
+        description: "上游没有新提交时也编译（手动运行默认开；定时任务不受影响，仍然只在有更新时才编）"
         type: boolean
-        default: false
+        default: true
+      packages:
+        description: "额外插件，逗号分隔；留空=用下方 DEFAULT_PACKAGES；填 none=不装额外插件"
+        type: string
+        default: ""
+      extra_feeds:
+        description: "额外 feed，分号分隔；留空=用下方 DEFAULT_EXTRA_FEEDS；填 none=不加额外 feed"
+        type: string
+        default: ""
+      make_jobs:
+        description: "并行编译数；留空自动"
+        type: string
+        default: ""
+      extra_config:
+        description: "追加到 .config 的配置行（分号分隔多条）；留空=不用"
+        type: string
+        default: ""
+
+# 预设编译参数：定时任务没有表单输入，编译时用这里的值。
+# 想改"每次编译都装什么插件"，改这两行即可（改完提交即生效）。
+#   DEFAULT_PACKAGES    逗号分隔的包名（不带 CONFIG_PACKAGE_ 前缀；-包名 表示取消默认包）
+#   DEFAULT_EXTRA_FEEDS 每条一行 src-git <feed名> <url>，多条用分号分隔（feed 名只能用 \w+）
+env:
+  DEFAULT_PACKAGES: "luci-app-ttyd,luci-app-openclash,luci-app-prism,luci-app-lumen,luci-app-zte-mesh,luci-app-flowproxy"
+  DEFAULT_EXTRA_FEEDS: ""
 
 permissions:
   contents: write   # 推送合并结果
@@ -100,9 +125,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ "${NEW_COMMITS}" = "0" ] && [ "${FORCE}" != "true" ]; then
-            echo "SYNCED=false" >> "$GITHUB_ENV"
-            echo "MERGED=false" >> "$GITHUB_OUTPUT"
+          if [ "${NEW_COMMITS}" = "0" ]; then
+            if [ "${FORCE}" != "true" ]; then
+              echo "上游没有新提交，且 force=false：不合并、不编译。"
+              echo "SYNCED=false" >> "$GITHUB_ENV"
+              echo "MERGED=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # force=true：源码没变也要编一次（改插件参数、重新出固件时用）。
+            echo "上游没有新提交，但 force=true：跳过合并，直接进入编译。"
+            echo "SYNCED=true" >> "$GITHUB_ENV"
+            echo "MERGED=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -131,6 +164,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD: ${{ github.event_name == 'schedule' || inputs.build }}
           DEVICES: ${{ inputs.devices || 'zte_g7615av5,star_sg350h,zte_f7005mv3' }}
+          PKG_IN: ${{ inputs.packages }}
+          FEED_IN: ${{ inputs.extra_feeds }}
+          JOBS_IN: ${{ inputs.make_jobs }}
+          CFG_IN: ${{ inputs.extra_config }}
+          DEF_PACKAGES: ${{ env.DEFAULT_PACKAGES }}
+          DEF_FEEDS: ${{ env.DEFAULT_EXTRA_FEEDS }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -140,11 +179,60 @@ jobs:
             exit 0
           fi
 
+          # 编译参数取值规则：
+          #   表单留空 -> 用工作流顶部的 DEFAULT_*（定时任务只有这一条路）
+          #   表单 none -> 明确不要（编"裸包"基线时用）
+          #   表单有值 -> 用填的
+          resolve() {
+            case "$1" in
+              none) printf '' ;;
+              '')   printf '%s' "$2" ;;
+              *)    printf '%s' "$1" ;;
+            esac
+          }
+
+          PACKAGES="$(resolve "${PKG_IN}" "${DEF_PACKAGES}")"
+          FEEDS="$(resolve "${FEED_IN}" "${DEF_FEEDS}")"
+
+          echo "== 编译参数 =="
+          echo "devices     = ${DEVICES}"
+          echo "packages    = ${PACKAGES:-（空，只构建平台基线）}"
+          echo "extra_feeds = ${FEEDS:-（空，只用仓库自带 feed）}"
+          echo "make_jobs   = ${JOBS_IN:-（自动）}"
+          echo "extra_config= ${CFG_IN:-（无）}"
+
           declare -A WF=(
             [zte_g7615av5]=build-g7615av5.yml
             [star_sg350h]=build-sg350h.yml
             [zte_f7005mv3]=build-f7005mv3.yml
           )
+
+          # 用 jq 拼 JSON：packages 里有逗号、extra_feeds 里有分号和 URL，
+          # 手写字符串容易把 JSON 拼坏。（没有 jq 时退回 python3）
+          if command -v jq >/dev/null 2>&1; then
+            BODY="$(jq -nc \
+              --arg ref next \
+              --arg packages "${PACKAGES}" \
+              --arg extra_feeds "${FEEDS}" \
+              --arg make_jobs "${JOBS_IN}" \
+              --arg extra_config "${CFG_IN}" \
+              '{ref: $ref, inputs: {packages: $packages, extra_feeds: $extra_feeds, make_jobs: $make_jobs, extra_config: $extra_config}}')"
+          else
+            BODY="$(python3 - "${PACKAGES}" "${FEEDS}" "${JOBS_IN}" "${CFG_IN}" <<'PY'
+          import json, sys
+          packages, extra_feeds, make_jobs, extra_config = sys.argv[1:5]
+          print(json.dumps({
+              "ref": "next",
+              "inputs": {
+                  "packages": packages,
+                  "extra_feeds": extra_feeds,
+                  "make_jobs": make_jobs,
+                  "extra_config": extra_config,
+              },
+          }))
+          PY
+          )"
+          fi
 
           for dev in $(printf '%s' "${DEVICES}" | tr ',' ' '); do
             dev="$(printf '%s' "${dev}" | tr -d '[:space:]')"
@@ -161,7 +249,7 @@ jobs:
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
               "https://api.github.com/repos/${REPO}/actions/workflows/${wf}/dispatches" \
-              -d '{"ref":"next","inputs":{"packages":"","extra_feeds":"","make_jobs":"","extra_config":""}}')"
+              -d "${BODY}")"
 
             if [ "${code}" = "204" ]; then
               echo "已触发 ${dev} → ${wf}"
