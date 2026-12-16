@@ -1,0 +1,242 @@
+---
+# 清理旧 Release：每个机型只保留最新 N 个（默认 3）个 Release，
+# 其余整个删掉（Release + 全部资产 + 对应 git tag）。
+#
+# 触发：
+#   - 定时：每周一 UTC 18:30（北京时间周一 02:30）。
+#     比 sync-upstream.yml（北京时间周一 04:00）早约 1.5 小时，
+#     留足余量避免和同步编译撞在一起（GitHub 定时任务高峰期可能延迟约 1 小时）。
+#   - 手动：Actions → Cleanup old releases → Run workflow
+#       dry_run 默认 false = 直接清理；
+#       勾上「仅预览」= 只打印将要删除的清单，不删、不写删除记录。
+#
+# 规则：
+#   - 按 tag 前缀 <机型>- 分组，机型固定三台（加新机型时同步改 DEVICES）。
+#   - 每个机型保留最新 keep 个（默认 3），按发布时间倒序。
+#   - draft（草稿）不参与统计、不删除。
+#   - GitHub 标记为 Latest 的 Release 永不删除（万一被人工挪到前 3 之外，只警告）。
+#   - "已删除"记录只在真正删除时写（运行摘要）；预览模式不写删除记录。
+name: Cleanup old releases
+
+on:
+  schedule:
+    # 每周一 UTC 18:30（北京时间周一 02:30），在同步编译之前跑。
+    - cron: "30 18 * * 0"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "仅预览不删除（默认不勾选 = 直接清理）"
+        type: boolean
+        default: false
+      keep:
+        description: "每个机型保留最新几个 Release"
+        type: string
+        default: "3"
+      device:
+        description: "只清理某个机型（zte_g7615av5 / star_sg350h / zte_f7005mv3）；留空 = 三个都清"
+        type: string
+        default: ""
+
+permissions:
+  contents: write   # 删除 Release / tag 必需
+
+concurrency:
+  group: cleanup-releases
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: cleanup old releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      KEEP_RAW: ${{ inputs.keep }}
+      DRY_RAW: ${{ inputs.dry_run }}
+      DEVICE_RAW: ${{ inputs.device }}
+      DEVICES: "zte_g7615av5 star_sg350h zte_f7005mv3"
+
+    steps:
+      - name: List releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/cleanup
+
+          # --paginate 翻完所有页；--jq 每行输出一个精简 JSON 对象。
+          gh api --paginate "repos/${REPO}/releases?per_page=100" \
+            --jq '.[] | {tag: .tag_name, created: .created_at, published: (.published_at // .created_at), draft: .draft, prerelease: .prerelease, assets: (.assets | length), size: ([.assets[].size] | add // 0)}' \
+            > /tmp/cleanup/releases.jsonl
+
+          echo "共读到 $(wc -l < /tmp/cleanup/releases.jsonl | tr -d ' ') 个 Release"
+
+          LATEST="$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+          printf '%s' "${LATEST}" > /tmp/cleanup/latest.txt
+          echo "GitHub 标记的 Latest: ${LATEST:-(无)}"
+
+      - name: Plan
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          KEEP="${KEEP_RAW:-3}"
+          if ! [[ "${KEEP}" =~ ^[0-9]+$ ]] || [ "${KEEP}" -lt 1 ]; then
+            echo "::error::keep 必须是 >= 1 的整数，收到：${KEEP}"
+            exit 1
+          fi
+
+          DRY="${DRY_RAW:-false}"
+          if [ "${DRY}" = "true" ]; then MODE="preview"; else MODE="delete"; fi
+
+          ALL="${DEVICES}"
+          ONLY="${DEVICE_RAW:-}"
+          SELECTED="${ALL}"
+          if [ -n "${ONLY}" ] && [ "${ONLY}" != "all" ]; then
+            case " ${ALL} " in
+              *" ${ONLY} "*) SELECTED="${ONLY}" ;;
+              *)
+                echo "::error::未知机型 '${ONLY}'；可选：${ALL// /, } 或 all"
+                exit 1
+                ;;
+            esac
+          fi
+
+          LATEST="$(cat /tmp/cleanup/latest.txt 2>/dev/null || true)"
+
+          : > /tmp/cleanup/delete.tsv
+          TOTAL=0
+          BYTES=0
+
+          echo "=================================================="
+          echo " Release 清理计划（keep=${KEEP}）"
+          echo "=================================================="
+
+          for dev in ${SELECTED}; do
+            if ! jq -sr --arg d "${dev}" '
+              [ .[]
+                | select(.draft == false)
+                | select(.tag | startswith($d + "-"))
+              ]
+              | sort_by(.published) | reverse
+              | .[] | [.tag, .published, (.assets|tostring), (.size|tostring)] | @tsv
+            ' /tmp/cleanup/releases.jsonl > /tmp/cleanup/rows.tsv; then
+              echo "::error::解析 ${dev} 的 Release 列表失败"
+              exit 1
+            fi
+            mapfile -t rows < /tmp/cleanup/rows.tsv
+
+            n="${#rows[@]}"
+            echo ""
+            echo "== ${dev}（现有 ${n} 个，保留 ${KEEP} 个）=="
+            if [ "${n}" -eq 0 ]; then
+              echo "（该机型还没有 Release）"
+              continue
+            fi
+
+            idx=0
+            for row in "${rows[@]}"; do
+              idx=$((idx + 1))
+              IFS=$'\t' read -r tag published assets size <<< "${row}"
+              mib="$(awk -v b="${size}" 'BEGIN{printf "%.1f", b/1048576}')"
+              if [ "${idx}" -le "${KEEP}" ]; then
+                echo "保留 ${idx}. ${tag}  发布 ${published}  ${assets} 资产 / ${mib} MiB"
+              elif [ "${tag}" = "${LATEST}" ]; then
+                echo "::warning::${tag} 是 GitHub 标记的 Latest，跳过不删（本次实际保留 ${KEEP} + 1 个）"
+              else
+                echo "待删 ${idx}. ${tag}  发布 ${published}  ${assets} 资产 / ${mib} MiB  → 整个 Release + tag"
+                printf '%s\t%s\t%s\t%s\t%s\n' "${dev}" "${tag}" "${published}" "${assets}" "${size}" \
+                  >> /tmp/cleanup/delete.tsv
+                TOTAL=$((TOTAL + 1))
+                BYTES=$((BYTES + size))
+              fi
+            done
+          done
+
+          echo ""
+          echo "=================================================="
+          echo " 机型数     = $(echo ${SELECTED} | wc -w | tr -d ' ')"
+          echo " 待删 Release = ${TOTAL}"
+          echo " 可释放空间   = $((BYTES / 1048576)) MiB"
+          if [ "${MODE}" = "preview" ]; then
+            echo " 模式       = 预览（dry_run=true）：以上 ${TOTAL} 个不会删除，也不写删除记录"
+          else
+            echo " 模式       = 执行：开始删除"
+          fi
+          echo "=================================================="
+
+          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "count=${TOTAL}" >> "$GITHUB_OUTPUT"
+          echo "keep=${KEEP}" >> "$GITHUB_OUTPUT"
+
+      - name: Delete old releases
+        if: steps.plan.outputs.mode == 'delete'
+        shell: bash
+        run: |
+          set -euo pipefail
+          : > /tmp/cleanup/deleted.tsv
+          : > /tmp/cleanup/failed.tsv
+
+          if [ ! -s /tmp/cleanup/delete.tsv ]; then
+            echo "没有需要删除的 Release。"
+            exit 0
+          fi
+
+          while IFS=$'\t' read -r dev tag published assets size; do
+            mib="$(awk -v b="${size}" 'BEGIN{printf "%.1f", b/1048576}')"
+            if gh release delete "${tag}" --yes --cleanup-tag; then
+              echo "已删除 ${tag}（${dev}，${assets} 资产，${mib} MiB）"
+              printf '%s\t%s\t%s\t%s\t%s\n' "${dev}" "${tag}" "${published}" "${assets}" "${size}" \
+                >> /tmp/cleanup/deleted.tsv
+            else
+              echo "::error::删除失败 ${tag}"
+              printf '%s\t%s\t%s\t%s\t%s\n' "${dev}" "${tag}" "${published}" "${assets}" "${size}" \
+                >> /tmp/cleanup/failed.tsv
+            fi
+          done < /tmp/cleanup/delete.tsv
+
+          echo "删除完成：成功 $(wc -l < /tmp/cleanup/deleted.tsv | tr -d ' ') 个，失败 $(wc -l < /tmp/cleanup/failed.tsv | tr -d ' ') 个"
+
+      - name: Write summary
+        if: steps.plan.outputs.mode == 'delete'
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## 🧹 Release 清理结果"
+            echo ""
+            echo "- 执行时间 (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- 保留策略: 每个机型保留最新 ${KEEP_RAW:-3} 个"
+            echo ""
+            echo "### 已删除"
+            echo ""
+            if [ -s /tmp/cleanup/deleted.tsv ]; then
+              echo "| 机型 | Release tag | 发布时间 | 资产数 | 大小 |"
+              echo "|---|---|---|---|---|"
+              while IFS=$'\t' read -r dev tag published assets size; do
+                mib="$(awk -v b="${size}" 'BEGIN{printf "%.1f", b/1048576}')"
+                echo "| ${dev} | \`${tag}\` | ${published} | ${assets} | ${mib} MiB |"
+              done < /tmp/cleanup/deleted.tsv
+            else
+              echo "（本次没有删除任何 Release）"
+            fi
+            echo ""
+            echo "### 失败"
+            echo ""
+            if [ -s /tmp/cleanup/failed.tsv ]; then
+              echo "| 机型 | Release tag | 发布时间 | 资产数 | 大小 |"
+              echo "|---|---|---|---|---|"
+              while IFS=$'\t' read -r dev tag published assets size; do
+                mib="$(awk -v b="${size}" 'BEGIN{printf "%.1f", b/1048576}')"
+                echo "| ${dev} | \`${tag}\` | ${published} | ${assets} | ${mib} MiB |"
+              done < /tmp/cleanup/failed.tsv
+            else
+              echo "（无）"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -s /tmp/cleanup/failed.tsv ]; then
+            echo "::error::有 Release 删除失败，见上表"
+            exit 1
+          fi

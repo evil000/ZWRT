@@ -415,6 +415,7 @@ build.config / packages-*.txt
 | LuCI 里看不到更新提示 | 先看 Release 里有没有 `zwrt-<机型>-r<rev>.bin`；再看路由器的 `/etc/config/fwupdate` 里 `repo` / `asset_match` 对不对；最后点一次「立即检查」 |
 | 同步工作流没触发任何编译 | 上游没新提交且 `force=false`（定时任务默认如此）→ 只同步不编译；手动 Run workflow 时 `force` 默认已改成 `true`，仍不编译就检查 `build` 是否为 false、`devices` 是否写错机型名 |
 | OOM / 超时 | `make_jobs` 设 2 或 3，减少插件，或用 self-hosted runner |
+| 找不到某个旧 Release 了 | 被自动清理删掉了：每个机型只保留最新 3 个（`cleanup-releases.yml`）。要看更早的版本，改 `keep` 或临时关掉定时清理 |
 
 ## 12. 历史审核记录（2026-12-01，run 46676727445）
 
@@ -603,6 +604,9 @@ GitHub 网页上的 **"Sync fork" 按钮只能手动点**，GitHub 没有官方�
 | 编译 | 合并成功（或 `force=true`）后自动 dispatch 选中的机型 build 工作流，编译完自动发 Release |
 | 参数 | 手动运行可选：编哪几台（`devices`）、上游没变也编（`force`，默认开）、只同步不编译（`build=false`）、插件与 feed（`packages` / `extra_feeds` / `make_jobs` / `extra_config`） |
 
+> 编译前（北京时间周一 02:30）还有一步 **Release 自动清理**，每个机型只保留最新 3 个 Release，
+> 详见 [## 16. 自动清理旧 Release](#16-自动清理旧-release)。
+
 ### 15.1 编译参数（packages / extra_feeds）
 
 **预设位置**：`.github/workflows/sync-upstream.yml` 顶部的 `env:`，两行：
@@ -652,4 +656,43 @@ env:
 - 想关掉定时编译：删掉 `sync-upstream.yml` 里的 `schedule:` 段，或把 `build` 默认改成 `false`；
 - 等价的手动做法：网页 `/branches` 对 `next` 点 **Sync fork → Update branch**，
   然后去 Actions 手动 Run workflow 编译。
+
+## 16. 自动清理旧 Release
+
+每次编译都会发一个 Release（每个 Release 里是一整套固件资产 + 插件清单，几十到上百 MiB）。
+不清理的话仓库会越攒越多。`.github/workflows/cleanup-releases.yml` 负责这件事。
+
+| 项 | 值 |
+|---|---|
+| 触发 | 每周一 UTC 18:30（北京时间周一 02:30），在同步编译（北京时间周一 04:00）之前；也可以手动 Run workflow |
+| 规则 | 按机型分组（tag 前缀 `<机型>-`），**每个机型保留最新 3 个 Release**，其余整个删掉（Release + 全部资产 + 对应 git tag） |
+| 输出 | 日志里按机型列出「保留 / 待删 / 可释放空间」；真正删除时在运行摘要里写「已删除 / 失败」清单 |
+
+### 16.1 手动运行
+
+Actions → **Cleanup old releases** → **Run workflow**：
+
+| 输入 | 默认 | 说明 |
+|---|---|---|
+| `dry_run` | 不勾选 | **不勾选 = 直接清理**；勾上 = 只预览打印清单，不删、不写删除记录 |
+| `keep` | `3` | 每个机型保留几个 |
+| `device` | 留空 | 只清某台（`zte_g7615av5` / `star_sg350h` / `zte_f7005mv3`）；留空 = 三台都清 |
+
+定时任务没有表单输入，一律**实际清理**（`keep=3`、三台都清）。
+
+### 16.2 要点
+
+- **"已删除"记录只在真正删除时写**：预览模式只打印清单，运行摘要里不会有删除记录；
+- **GitHub 标记为 Latest 的 Release 永不删除**：万一它被人工挪到保留窗口之外，只打 warning 跳过；
+- **draft（草稿）Release 不参与统计，也不会被删**；
+- 删除用 `gh release delete <tag> --yes --cleanup-tag`，所以**对应的 git tag 一起消失**；
+- 某条删除失败不影响其余条目，最后统一列出失败项并让 job 以失败状态结束；
+- **加新机型时改两处**：`cleanup-releases.yml` 顶部的 `DEVICES` 列表，和 `sync-upstream.yml` 的机型映射；
+- 时序提醒：清理跑在编译**之前**，所以清理完是 3 个旧版，编译完会变成 4 个（新的那台 + 3 个旧的），
+  到下周清理再回到 3 个。这是"先清理后编译"的预期结果。
+
+### 16.3 想临时多留几个
+
+改 `keep` 输入即可（`keep=5` 就每台留 5 个），不用改代码；
+想长期改默认值就编辑 `cleanup-releases.yml` 里 `workflow_dispatch` 的 `keep` 默认值。
 
