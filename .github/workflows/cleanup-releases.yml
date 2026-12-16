@@ -201,18 +201,38 @@ jobs:
             fi
 
             # 2) 删对应的 git tag（Release 删掉后 tag 会变成游离引用）
-            #    tag 里可能有斜杠等需要转义的字符，先做 URL 编码。
+            #    先用原始路径删；路径含特殊字符时再试 URL 编码后的路径。
+            #    404 / Not Found = tag 本来就不存在（或已经删过），算达成目的。
             ENC_TAG="$(printf '%s' "${tag}" | jq -sRr @uri)"
-            if ! gh api -X DELETE "repos/${REPO}/git/refs/tags/${ENC_TAG}" >/dev/null 2>/tmp/cleanup/err_tag; then
-              # 404 = tag 本来就不存在，算成功；其它错误只警告，不影响 Release 已删的事实。
-              if grep -q "404" /tmp/cleanup/err_tag; then
-                echo "已删除 ${tag}（Release + 资产；tag 不存在，跳过）"
-              else
-                echo "::warning::Release 已删，但 tag 删除失败 ${tag}：$(tr '\n' ' ' < /tmp/cleanup/err_tag)"
-                echo "已删除 ${tag}（${dev}，${assets} 资产，${mib} MiB；tag 未删）"
+            TAG_OK=0
+            for path in "${tag}" "${ENC_TAG}"; do
+              if gh api -X DELETE "repos/${REPO}/git/refs/tags/${path}" >/dev/null 2>/tmp/cleanup/err_tag; then
+                TAG_OK=1
+                break
               fi
-            else
+              # GitHub 的 404 响应体是 {"message":"Not Found"}，不含 404 字样，两种都认。
+              if grep -qiE '"(404|Not Found)"' /tmp/cleanup/err_tag; then
+                TAG_OK=2
+                # 原始路径 404 时再试一次编码路径（万一路径需要转义）
+                if [ "${path}" = "${tag}" ] && [ "${ENC_TAG}" != "${tag}" ]; then
+                  continue
+                fi
+                break
+              fi
+              # 其它错误（403/500 等）：换一种路径再试一次
+              if [ "${path}" = "${tag}" ] && [ "${ENC_TAG}" != "${tag}" ]; then
+                continue
+              fi
+              break
+            done
+
+            if [ "${TAG_OK}" = "1" ]; then
               echo "已删除 ${tag}（${dev}，${assets} 资产，${mib} MiB；含 tag）"
+            elif [ "${TAG_OK}" = "2" ]; then
+              echo "已删除 ${tag}（${dev}，${assets} 资产，${mib} MiB；tag 不存在，跳过）"
+            else
+              echo "::warning::Release 已删，但 tag 删除失败 ${tag}：$(tr '\n' ' ' < /tmp/cleanup/err_tag)"
+              echo "已删除 ${tag}（${dev}，${assets} 资产，${mib} MiB；tag 未删）"
             fi
 
             printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
