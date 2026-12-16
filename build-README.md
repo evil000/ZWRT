@@ -85,29 +85,42 @@ Actions → 选机型（Build ImmortalWrt (ZTE G7615AV5) / (STAR SG350H) / (ZTE 
 
 构建成功、且 `Package gate` 通过后，workflow 会自动：
 
-1. 给可刷机镜像加上版本标识，格式为
-   `<原名>-<版本号>-<源码短SHA>-<UTC时间戳>-<类型>`，例如
-   `zwrt-zte-zx279133-zte_f7005mv3-25.12-SNAPSHOT-a8107b55-20261209-071530-squashfs-sysupgrade.bin`
-   （`next` 把 `VERSION_DIST` 默认值改成了 `ZWRT`，所以前缀从 `immortalwrt-` 变成 `zwrt-`；
-   `master` 上的旧产物仍是 `immortalwrt-`）；
-2. 另外复制一份**在线升级专用**的镜像 `zwrt-<机型>-r<revision>.bin`
-   （内容与上面的 sysupgrade 包完全相同，只是文件名带 revision）；
-   `luci-app-fwupdate` 只认这种名字，详见 [## 14. 固件在线升级](#14-固件在线升级luci-app-fwupdate)；
+1. **主镜像**命名成 `zwrt-<机型>-r<revision>.bin`，例如
+   `zwrt-star_sg350h-r38715-9ee47aa83a.bin`。
+   `revision` 就是固件自报的 `DISTRIB_REVISION`（源码提交数 + 短 SHA），
+   `luci-app-fwupdate` 只认这种名字，详见 [## 14. 固件在线升级](#14-固件在线升级luci-app-fwupdate)。
+   **这一份同时是「在线升级用的镜像」和「手动 sysupgrade 用的包」**，不再重复发一份长名字；
+2. **RAM 预演镜像**命名成 `zwrt-<机型>-r<revision>-initramfs.itb`，例如
+   `zwrt-star_sg350h-r38715-9ee47aa83a-initramfs.itb`（FIT + initrd，不写 flash）；
 3. 生成 `SHA256SUMS`；
 4. 以 `<机型>-<版本号>-<短SHA>-<时间戳>` 为 tag 创建 GitHub Release，把 `out/*` 作为**公开资产**上传；
 5. 同时保留 Actions artifact（30 天）作为备份。
+
+**不再发布的文件**（避免混淆和重复下载）：
+
+| 不发布 | 原因 |
+|---|---|
+| `*-squashfs-sysupgrade.bin` 的副本 | 与主镜像字节完全相同，纯重复 |
+| `rootfs.cpio.gz` | 中间产物，不能单独刷 |
+| `*.manifest` | 内容就是 `packages-installed.txt` |
+| 构建自带的 `sha256sums` | 记录的是改名前的文件名，对发布资产无意义（还会和 `SHA256SUMS` 撞名导致 HTTP 422） |
 
 Release 资产公开可下、无需登录，建议用多线程（否则单连接常被 Azure 限到几十 KB/s）：
 
 ```bash
 aria2c -x16 -s16 -k1M \
-  -o f7005mv3.bin \
-  "https://github.com/<你>/ZWRT/releases/download/<tag>/<资产名>"
+  -o sg350h.bin \
+  "https://github.com/evil000/ZWRT/releases/download/<tag>/zwrt-star_sg350h-r38715-9ee47aa83a.bin"
 ```
 
-> - 版本号取自 `include/version.mk` 的默认 release 号（当前 `25.12-SNAPSHOT`），取不到则兜底同值。
+> - 版本号取自 `include/version.mk` 的默认 release 号（当前 `25.12-SNAPSHOT`），取不到则兜底同值；
+>   它和构建时间戳、源码 SHA 都写在 **Release tag** 和 **release notes** 里，不在资产文件名里。
+> - 文件名前缀是 `zwrt-`（上游把 `VERSION_DIST` 默认值改成了 `ZWRT`；`master` 上的旧产物仍是 `immortalwrt-`）。
 > - 发布需要 `contents: write`：核心 `build-zte-onu.yml` 与三个薄壳都已声明；若 fork 的 Actions 被组织策略限制写权限，会在 `Publish release` 步报错。
 > - 每次构建都会新建 release/tag，旧的可在网页删除；若不想累积，可改成“每机型一个滚动 release + `gh release upload --clobber`”。
+> - 手动刷机时文件名不需要 `-squashfs-sysupgrade` 后缀：`sysupgrade` / `validate_firmware_image`
+>   按**内容**（tar 里的 `CONTROL` / `kernel` / `root`）校验，不看文件名。
+>   但**外部脚本**若用 `*-squashfs-sysupgrade.bin` 通配找文件，要改成 `zwrt-<机型>-r*.bin`。
 
 ## 4. 默认装了什么（三层来源）
 
@@ -322,11 +335,16 @@ LXC（Linux Containers）是共享宿主内核的系统级容器，能跑 Debian
 这是 workflow 里的固定标签，与固件文件名前缀无关；`next` 上产出的固件文件名前缀是 `zwrt-`）：
 
 ```text
-*_<device>-squashfs-sysupgrade.bin   # 主固件：tar（CONTROL + kernel + root）
-*_<device>-initramfs.itb             # FIT + initrd，可做 RAM 启动预演
-*.manifest / profiles.json / sha256sums / *.buildinfo
+zwrt-<device>-r<rev>.bin            # 主固件：tar（CONTROL + kernel + root），在线升级 + 手动 sysupgrade 共用
+zwrt-<device>-r<rev>-initramfs.itb  # FIT + initrd，可做 RAM 启动预演
+profiles.json / *.buildinfo / SHA256SUMS
 build.config / packages-*.txt
 ```
+
+> `<rev>` = 固件自报的 `DISTRIB_REVISION`（如 `r38715-9ee47aa83a`）。
+> `bin/targets/zte/zx279133/` 下的**构建原名**（`*-squashfs-sysupgrade.bin`、`*-initramfs.itb`、
+> `*.manifest`、`rootfs.cpio.gz`、构建自带 `sha256sums`）保持不变，只是发布时换了名字或不发布，
+> 详见 [## 3.1](#31-产物命名与-release自动发布)。
 
 ### 两种 kernel 格式
 
@@ -491,7 +509,7 @@ git push --force-with-lease origin next
    从最新往下找，找**第一个**带镜像、且镜像名里含本机型名的那个。
 3. **镜像名必须以 `-<revision>.bin` 结尾**（上游 `fwupdate.uc` 的正则
    `-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$`），例如
-   `zwrt-zte_g7615av5-r38714-a43dffdec3.bin` —— 这就是 workflow 额外多发的那份"在线升级镜像"。
+   `zwrt-zte_g7615av5-r38714-a43dffdec3.bin` —— 这就是 Release 里的**主镜像**（在线升级和手动刷机共用这一份）。
 4. **比数字**：Release 里的 `r` 数字 > 固件自己的数字 → 状态变 `available`，
    LuCI 概览页出现 "A new firmware has been released"，固件更新页出现"下载并安装"按钮。
 
@@ -503,7 +521,7 @@ git push --force-with-lease origin next
 本仓库 next 变新（提交数 +N）
    ↓  Actions: Build ... （手动 workflow_dispatch，或定时任务自动 dispatch）
 编译完成 → 发一个 Release：<机型>-<版本>-<SHA>-<时间>
-   资产里多一份 zwrt-<机型>-r<新提交数>-<新SHA>.bin   ← 在线升级认的是这一份
+   资产里的主镜像 zwrt-<机型>-r<新提交数>-<新SHA>.bin   ← 在线升级认的就是这一份
    ↓
 路由器上的 fwupdate 守护进程去查（每天一次，开机 5~15 分钟后第一次；也可手动点"立即检查"）
    ↓ 查到 Release 的 revision 数字比本机大
@@ -562,7 +580,7 @@ fwupdate verify     # sysupgrade --test 预检
 | 改动 | 为什么必须改 |
 |---|---|
 | `actions/checkout` 改 `fetch-depth: 0`，构建前算出 revision 并写进源码根的 `version` 文件 | 浅克隆会让 `scripts/getver.sh` 算出 `r0-<hash>`，提交数恒为 0，永远判断不出新版本（官方教程里的 `clone --depth=1` 也有这个问题） |
-| Release 额外发一份 `zwrt-<机型>-r<rev>.bin` | fwupdate 只认 `-<revision>.bin` 结尾的资产，`-squashfs-sysupgrade.bin` 它匹配不上 |
+| Release 的主镜像命名成 `zwrt-<机型>-r<rev>.bin` | fwupdate 只认 `-<revision>.bin` 结尾的资产，`-squashfs-sysupgrade.bin` 它匹配不上；这一份同时用于在线升级和手动刷机，不重复发两份 |
 | `package/utils/fwupdate/files/fwupdate.uc` 增加 `asset_match` 选项 | GitHub 的 `releases/latest` 不分机型，三机型共用一个仓库时会拿到别的机型的 Release；设了 `asset_match` 后会从新到旧逐个找本机型的镜像 |
 
 > `asset_match` 是我们给上游 `fwupdate` 加的**小改动**（上游本身没有）。

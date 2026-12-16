@@ -156,6 +156,16 @@ jobs:
             exit 1
           fi
 
+          # 提交数必须是正数。浅克隆（fetch-depth: 1）时 getver.sh 会给出 r0-<hash>，
+          # 这个值虽然长得合法，但在线升级永远比较不出"更新"，属于静默失效，必须挡下来。
+          REV_COUNT="${REVISION#r}"
+          REV_COUNT="${REV_COUNT%%[-+]*}"
+          if [ "${REV_COUNT}" = "0" ]; then
+            echo "ERROR: revision 的提交数为 0（${REVISION}）"
+            echo "提示: 浅克隆会让 scripts/getver.sh 只数到 0 个提交；fetch-depth 必须是 0。"
+            exit 1
+          fi
+
           # 把 revision 固定下来：scripts/getver.sh 优先读源码根的 version 文件，
           # 写了它，构建时 include/toplevel.mk 拿到的 REVISION 就是这个值。
           # 这样 /etc/openwrt_release 的 DISTRIB_REVISION、version.buildinfo、
@@ -661,34 +671,27 @@ jobs:
 
       - name: Collect firmware
         if: success()
-        env:
-          BUILD_ID: ${{ steps.stamp.outputs.build_id }}
         run: |
           set -euo pipefail
           mkdir -p out
-          find bin/targets/zte/zx279133 -maxdepth 1 -type f \
-            \( -name "*.bin" -o -name "*.itb" -o -name "*.tar" \
-               -o -name "*.cpio.gz" -o -name "*.manifest" -o -name "*.buildinfo" \
-               -o -name "profiles.json" -o -name "sha256sums" \) \
-            -exec cp -v {} out/ \;
-          cp -v .config out/build.config
 
-          # 给可直接刷机的镜像加上版本标识（版本号-源码短SHA-UTC时间戳）。
-          # 只改 out/ 里的副本，bin/targets 下的原名保持不变（Verify 步骤已先跑完）。
-          for f in out/*; do
-            b="$(basename "$f")"
-            case "$b" in
-              *-squashfs-sysupgrade.bin)
-                mv "$f" "out/${b%-squashfs-sysupgrade.bin}-${BUILD_ID}-squashfs-sysupgrade.bin" ;;
-              *-initramfs.itb)
-                mv "$f" "out/${b%-initramfs.itb}-${BUILD_ID}-initramfs.itb" ;;
-            esac
-          done
+          # 发布出去的资产只有两类镜像 + 一堆盘点/元数据文件：
+          #   主镜像   -> zwrt-<机型>-r<revision>.bin      （在线升级 + 手动 sysupgrade 共用同一份）
+          #   预演镜像 -> zwrt-<机型>-r<revision>-initramfs.itb （RAM 启动预演，不写 flash）
+          # 不再发布：
+          #   *-squashfs-sysupgrade.bin 的副本（与主镜像字节完全相同，纯重复）
+          #   *.cpio.gz（中间产物，不能单独刷）
+          #   *.manifest（内容就是 packages-installed.txt）
+          #   构建自带的 sha256sums（记录的是改名前的文件名，对发布资产无意义；
+          #     且资产名不区分大小写，会和 SHA256SUMS 撞名导致 HTTP 422）
+          SRC_SYSUP="$(ls bin/targets/zte/zx279133/*-squashfs-sysupgrade.bin 2>/dev/null | head -1 || true)"
+          SRC_ITB="$(ls bin/targets/zte/zx279133/*-initramfs.itb 2>/dev/null | head -1 || true)"
 
-          # 在线升级（luci-app-fwupdate）用的镜像。
-          # fwupdate.uc 只认以 "-<revision>.bin" 结尾的资产（正则
-          #   -(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$），
-          # "-squashfs-sysupgrade.bin" 这种名字它匹配不上，也就永远提示不了更新。
+          if [ -z "${SRC_SYSUP}" ]; then
+            echo "ERROR: bin/targets/zte/zx279133/ 里找不到 *-squashfs-sysupgrade.bin"
+            exit 1
+          fi
+
           # revision 取自构建产物 version.buildinfo（= scripts/getver.sh 的输出，
           # 和固件 /etc/openwrt_release 里的 DISTRIB_REVISION 同一个来源），
           # 所以资产名和固件自报的版本永远对得上。
@@ -703,25 +706,57 @@ jobs:
             exit 1
           fi
 
+          REV_COUNT="${REVBUILT#r}"
+          REV_COUNT="${REV_COUNT%%[-+]*}"
+          if [ "${REV_COUNT}" = "0" ]; then
+            echo "ERROR: revision 的提交数为 0（${REVBUILT}），在线升级永远判断不出新版本"
+            exit 1
+          fi
+
           if [ "${REVBUILT}" != "${REVISION}" ]; then
             echo "ERROR: version.buildinfo(${REVBUILT}) 与构建前算出的 revision(${REVISION}) 不一致"
-            echo "提示: OTA 资产名必须和固件自报的 DISTRIB_REVISION 一致，否则在线升级判断不了新旧。"
+            echo "提示: 资产名必须和固件自报的 DISTRIB_REVISION 一致，否则在线升级判断不了新旧。"
             exit 1
           fi
           echo "OTA revision = ${REVBUILT}"
 
-          SYSUP="$(ls out/*-squashfs-sysupgrade.bin 2>/dev/null | head -1 || true)"
-          if [ -z "${SYSUP}" ]; then
-            echo "ERROR: out/ 里找不到 *-squashfs-sysupgrade.bin，无法生成在线升级镜像"
+          OTA_NAME="zwrt-${DEVICE}-${REVBUILT}.bin"
+          ITB_NAME="zwrt-${DEVICE}-${REVBUILT}-initramfs.itb"
+          cp -v "${SRC_SYSUP}" "out/${OTA_NAME}"
+          if [ -n "${SRC_ITB}" ]; then
+            cp -v "${SRC_ITB}" "out/${ITB_NAME}"
+          else
+            echo "提示: 没有找到 *-initramfs.itb，Release 里不会有 RAM 预演镜像。"
+          fi
+          echo "主镜像   = ${OTA_NAME}"
+          echo "预演镜像 = ${ITB_NAME}"
+
+          # 防回归：out/ 里必须恰好一个 .bin，且名字要能被 fwupdate 认出来。
+          # （fwupdate.uc 的正则是 -(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$；
+          #   名字一旦被改坏，在线升级会静默失效，所以在这里直接失败。）
+          BIN_COUNT="$(find out -maxdepth 1 -type f -name "*.bin" | wc -l | tr -d " ")"
+          if [ "${BIN_COUNT}" != "1" ]; then
+            echo "ERROR: out/ 里有 ${BIN_COUNT} 个 .bin，必须恰好 1 个（在线升级镜像）"
+            find out -maxdepth 1 -type f -name "*.bin" -exec ls -l {} \;
             exit 1
           fi
-          OTA_NAME="zwrt-${DEVICE}-${REVBUILT}.bin"
-          cp -v "${SYSUP}" "out/${OTA_NAME}"
-          echo "OTA asset = ${OTA_NAME}"
+          if ! printf '%s' "${OTA_NAME}" | grep -qE "^zwrt-${DEVICE}-r[0-9]+(\+[0-9]+)?-[0-9a-f]+\.bin$"; then
+            echo "ERROR: 主镜像名不符合 fwupdate 的正则: ${OTA_NAME}"
+            echo "提示: 必须以 -r<revision>.bin 结尾，例如 zwrt-${DEVICE}-${REVBUILT}.bin"
+            exit 1
+          fi
+          if [ "$(wc -c < "${SRC_SYSUP}" | tr -d ' ')" != "$(wc -c < "out/${OTA_NAME}" | tr -d ' ')" ]; then
+            echo "ERROR: 主镜像大小与构建产物不一致，复制可能出错"
+            exit 1
+          fi
 
-          # 校验和。排除生成中的 SHA256SUMS 自身，以及构建自带的 sha256sums
-          # （后者记录的是改名前 / bin/targets 下的文件名，对发布资产已无意义；
-          #   且 Release 资产名不区分大小写，会和 SHA256SUMS 撞名导致 HTTP 422）。
+          # 元数据与盘点文件
+          for f in bin/targets/zte/zx279133/*.buildinfo bin/targets/zte/zx279133/profiles.json; do
+            [ -f "${f}" ] && cp -v "${f}" out/
+          done
+          cp -v .config out/build.config
+
+          # 校验和（在改名之后生成，自动覆盖新的文件名）
           ( cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS ! -name sha256sums -exec sha256sum {} + | sort -k2 > SHA256SUMS )
           ls -lh out
 
@@ -779,7 +814,8 @@ jobs:
             echo "- 构建时间 (UTC): \`${BUILD_TS}\`"
             echo "- Build ID: \`${BUILD_ID}\`"
             echo "- 固件 revision: \`${REVISION}\`"
-            echo "- 在线升级镜像: \`zwrt-${DEVICE}-${REVISION}.bin\`（LuCI → 系统 → 固件更新）"
+            echo "- 固件镜像: \`zwrt-${DEVICE}-${REVISION}.bin\`（在线升级 / 手动 sysupgrade 共用这一份）"
+            echo "- RAM 预演镜像: \`zwrt-${DEVICE}-${REVISION}-initramfs.itb\`（不写 flash）"
             echo "- Actions: [#${{ github.run_number }}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
             echo
             echo "请求插件:"
