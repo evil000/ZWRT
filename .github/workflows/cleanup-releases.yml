@@ -16,6 +16,10 @@
 #   - draft（草稿）不参与统计、不删除。
 #   - GitHub 标记为 Latest 的 Release 永不删除（万一被人工挪到前 3 之外，只警告）。
 #   - "已删除"记录只在真正删除时写（运行摘要）；预览模式不写删除记录。
+#
+# 实现说明：删除走 REST API（DELETE /releases/{id} + DELETE /git/refs/tags/{tag}），
+# 不用 `gh release delete --cleanup-tag`——后者要靠本地 git 仓库推 tag，
+# 在没有 checkout 的 job 里会报 "not a git repository"。
 name: Cleanup old releases
 
 on:
@@ -66,7 +70,7 @@ jobs:
 
           # --paginate 翻完所有页；--jq 每行输出一个精简 JSON 对象。
           gh api --paginate "repos/${REPO}/releases?per_page=100" \
-            --jq '.[] | {tag: .tag_name, created: .created_at, published: (.published_at // .created_at), draft: .draft, prerelease: .prerelease, assets: (.assets | length), size: ([.assets[].size] | add // 0)}' \
+            --jq '.[] | {id: .id, tag: .tag_name, published: (.published_at // .created_at), draft: .draft, assets: (.assets | length), size: ([.assets[].size] | add // 0)}' \
             > /tmp/cleanup/releases.jsonl
 
           echo "共读到 $(wc -l < /tmp/cleanup/releases.jsonl | tr -d ' ') 个 Release"
@@ -120,7 +124,7 @@ jobs:
                 | select(.tag | startswith($d + "-"))
               ]
               | sort_by(.published) | reverse
-              | .[] | [.tag, .published, (.assets|tostring), (.size|tostring)] | @tsv
+              | .[] | [(.id|tostring), .tag, .published, (.assets|tostring), (.size|tostring)] | @tsv
             ' /tmp/cleanup/releases.jsonl > /tmp/cleanup/rows.tsv; then
               echo "::error::解析 ${dev} 的 Release 列表失败"
               exit 1
@@ -138,7 +142,7 @@ jobs:
             idx=0
             for row in "${rows[@]}"; do
               idx=$((idx + 1))
-              IFS=$'\t' read -r tag published assets size <<< "${row}"
+              IFS=$'\t' read -r rid tag published assets size <<< "${row}"
               mib="$(awk -v b="${size}" 'BEGIN{printf "%.1f", b/1048576}')"
               if [ "${idx}" -le "${KEEP}" ]; then
                 echo "保留 ${idx}. ${tag}  发布 ${published}  ${assets} 资产 / ${mib} MiB"
@@ -146,7 +150,8 @@ jobs:
                 echo "::warning::${tag} 是 GitHub 标记的 Latest，跳过不删（本次实际保留 ${KEEP} + 1 个）"
               else
                 echo "待删 ${idx}. ${tag}  发布 ${published}  ${assets} 资产 / ${mib} MiB  → 整个 Release + tag"
-                printf '%s\t%s\t%s\t%s\t%s\n' "${dev}" "${tag}" "${published}" "${assets}" "${size}" \
+                printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+                  "${dev}" "${rid}" "${tag}" "${published}" "${assets}" "${size}" \
                   >> /tmp/cleanup/delete.tsv
                 TOTAL=$((TOTAL + 1))
                 BYTES=$((BYTES + size))
@@ -183,17 +188,36 @@ jobs:
             exit 0
           fi
 
-          while IFS=$'\t' read -r dev tag published assets size; do
+          while IFS=$'\t' read -r dev rid tag published assets size; do
             mib="$(awk -v b="${size}" 'BEGIN{printf "%.1f", b/1048576}')"
-            if gh release delete "${tag}" --yes --cleanup-tag; then
-              echo "已删除 ${tag}（${dev}，${assets} 资产，${mib} MiB）"
-              printf '%s\t%s\t%s\t%s\t%s\n' "${dev}" "${tag}" "${published}" "${assets}" "${size}" \
-                >> /tmp/cleanup/deleted.tsv
-            else
-              echo "::error::删除失败 ${tag}"
-              printf '%s\t%s\t%s\t%s\t%s\n' "${dev}" "${tag}" "${published}" "${assets}" "${size}" \
+
+            # 1) 删 Release（连同它的全部资产）
+            if ! gh api -X DELETE "repos/${REPO}/releases/${rid}" >/dev/null 2>/tmp/cleanup/err_rel; then
+              echo "::error::删除 Release 失败 ${tag}：$(tr '\n' ' ' < /tmp/cleanup/err_rel)"
+              printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "${dev}" "${rid}" "${tag}" "${published}" "${assets}" "${size}" \
                 >> /tmp/cleanup/failed.tsv
+              continue
             fi
+
+            # 2) 删对应的 git tag（Release 删掉后 tag 会变成游离引用）
+            #    tag 里可能有斜杠等需要转义的字符，先做 URL 编码。
+            ENC_TAG="$(printf '%s' "${tag}" | jq -sRr @uri)"
+            if ! gh api -X DELETE "repos/${REPO}/git/refs/tags/${ENC_TAG}" >/dev/null 2>/tmp/cleanup/err_tag; then
+              # 404 = tag 本来就不存在，算成功；其它错误只警告，不影响 Release 已删的事实。
+              if grep -q "404" /tmp/cleanup/err_tag; then
+                echo "已删除 ${tag}（Release + 资产；tag 不存在，跳过）"
+              else
+                echo "::warning::Release 已删，但 tag 删除失败 ${tag}：$(tr '\n' ' ' < /tmp/cleanup/err_tag)"
+                echo "已删除 ${tag}（${dev}，${assets} 资产，${mib} MiB；tag 未删）"
+              fi
+            else
+              echo "已删除 ${tag}（${dev}，${assets} 资产，${mib} MiB；含 tag）"
+            fi
+
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+              "${dev}" "${rid}" "${tag}" "${published}" "${assets}" "${size}" \
+              >> /tmp/cleanup/deleted.tsv
           done < /tmp/cleanup/delete.tsv
 
           echo "删除完成：成功 $(wc -l < /tmp/cleanup/deleted.tsv | tr -d ' ') 个，失败 $(wc -l < /tmp/cleanup/failed.tsv | tr -d ' ') 个"
@@ -214,7 +238,7 @@ jobs:
             if [ -s /tmp/cleanup/deleted.tsv ]; then
               echo "| 机型 | Release tag | 发布时间 | 资产数 | 大小 |"
               echo "|---|---|---|---|---|"
-              while IFS=$'\t' read -r dev tag published assets size; do
+              while IFS=$'\t' read -r dev rid tag published assets size; do
                 mib="$(awk -v b="${size}" 'BEGIN{printf "%.1f", b/1048576}')"
                 echo "| ${dev} | \`${tag}\` | ${published} | ${assets} | ${mib} MiB |"
               done < /tmp/cleanup/deleted.tsv
@@ -227,7 +251,7 @@ jobs:
             if [ -s /tmp/cleanup/failed.tsv ]; then
               echo "| 机型 | Release tag | 发布时间 | 资产数 | 大小 |"
               echo "|---|---|---|---|---|"
-              while IFS=$'\t' read -r dev tag published assets size; do
+              while IFS=$'\t' read -r dev rid tag published assets size; do
                 mib="$(awk -v b="${size}" 'BEGIN{printf "%.1f", b/1048576}')"
                 echo "| ${dev} | \`${tag}\` | ${published} | ${assets} | ${mib} MiB |"
               done < /tmp/cleanup/failed.tsv
