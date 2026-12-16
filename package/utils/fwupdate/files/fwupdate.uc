@@ -17,6 +17,22 @@
 //   fwupdate upgrade [-n]        install it (-n: do not keep the settings)
 //   fwupdate ignore [revision]   do not announce this release (none: undo)
 //   fwupdate daemon              check once a day (run by procd)
+//
+// Configuration (/etc/config/fwupdate, section "main"):
+//
+//   auto_check    check once a day (0 disables the daemon)
+//   repo          owner/name of the GitHub repository with the releases
+//   api_url       check this URL instead of the GitHub API (a single release)
+//   mirror        prefix for the download URL, e.g. "https://ghfast.top/"
+//   proxy         HTTP proxy for curl, e.g. "http://192.168.5.2:7890"
+//   ignore        revision that should not be announced any more
+//   asset_match   only accept images whose file name contains this text.
+//
+// "asset_match" is for repositories that publish several devices: the release
+// list of GitHub is not filtered by device, so the newest release of the
+// repository may well belong to another device. With "asset_match" set to the
+// device name, the releases are walked from the newest one and the first
+// release that carries a matching image is used.
 
 'use strict';
 
@@ -42,7 +58,8 @@ function config() {
 		api_url: s.api_url,
 		mirror: s.mirror,
 		proxy: s.proxy,
-		ignore: s.ignore
+		ignore: s.ignore,
+		asset_match: s.asset_match
 	};
 }
 
@@ -122,11 +139,15 @@ function curl(cfg, args) {
 	return err;
 }
 
-function release_image(rel) {
+function release_image(rel, needle) {
 	for (let a in rel.assets || []) {
 		let m = match(a.name, /-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$/);
 
 		if (!m)
+			continue;
+
+		// Only images of this device, when the repository publishes several.
+		if (needle && length(split(a.name, needle)) < 2)
 			continue;
 
 		let sha256 = match(a.digest || '', /^sha256:([0-9a-f]{64})$/);
@@ -146,16 +167,50 @@ function release_image(rel) {
 function check() {
 	let cfg = config();
 	let prev = read_json(CHECK_FILE) || {};
-	let url = cfg.api_url || sprintf('https://api.github.com/repos/%s/releases/latest', cfg.repo);
 	let out = STATE_DIR + '/release.json';
-	let err = curl(cfg, [ '--connect-timeout', '10', '--max-time', '20',
-		'-H', 'Accept: application/vnd.github+json', '-o', out, url ]);
-	let rel = err ? null : read_json(out);
+	let err = null;
+	let rel = null;
 
-	fs.unlink(out);
+	if (cfg.asset_match && !cfg.api_url) {
+		// The repository publishes several devices: walk the releases from the
+		// newest one and take the first that carries an image of this device.
+		let url = sprintf('https://api.github.com/repos/%s/releases?per_page=100', cfg.repo);
 
-	if (!err && type(rel) != 'object')
-		err = 'GitHub sent something that is not a release';
+		err = curl(cfg, [ '--connect-timeout', '10', '--max-time', '30',
+			'-H', 'Accept: application/vnd.github+json', '-o', out, url ]);
+
+		let list = err ? null : read_json(out);
+
+		fs.unlink(out);
+
+		if (!err && type(list) != 'array')
+			err = 'GitHub sent something that is not a list of releases';
+
+		if (!err) {
+			for (let r in list) {
+				if (release_image(r, cfg.asset_match)) {
+					rel = r;
+					break;
+				}
+			}
+
+			if (!rel)
+				err = sprintf('No release with an image for %s', cfg.asset_match);
+		}
+	}
+	else {
+		let url = cfg.api_url || sprintf('https://api.github.com/repos/%s/releases/latest', cfg.repo);
+
+		err = curl(cfg, [ '--connect-timeout', '10', '--max-time', '20',
+			'-H', 'Accept: application/vnd.github+json', '-o', out, url ]);
+
+		rel = err ? null : read_json(out);
+
+		fs.unlink(out);
+
+		if (!err && type(rel) != 'object')
+			err = 'GitHub sent something that is not a release';
+	}
 
 	let result = { time: time(), error: err, release: prev.release };
 
@@ -166,7 +221,7 @@ function check() {
 			url: rel.html_url,
 			published: rel.published_at,
 			notes: rel.body,
-			image: release_image(rel)
+			image: release_image(rel, cfg.asset_match)
 		};
 
 	write_json(CHECK_FILE, result);

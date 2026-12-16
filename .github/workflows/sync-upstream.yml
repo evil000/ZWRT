@@ -1,0 +1,173 @@
+---
+# 定时同步上游 fxfall/ZWRT，并（可选）自动触发三机型编译。
+#
+# GitHub 网页上那个 "Sync fork" 按钮只能手动点，没有定时版。这里用定时任务做同样的事：
+#   1. 拉取 upstream/next
+#   2. 上游没有新提交 → 直接结束（不产生无意义的编译）
+#   3. 上游有新提交 → merge 进本仓库的 next 并推送
+#   4. 按需 dispatch 三个机型的 build 工作流（编译 + 发 Release）
+#
+# 说明：
+#   - 用 GITHUB_TOKEN 推送不会触发仓库里的其他 workflow（GitHub 的防递归机制），
+#     所以编译必须像下面这样显式 dispatch，否则同步完不会有人编译。
+#   - 定时任务跑在默认分支上，本仓库默认分支就是 next。
+#   - 定时任务在仓库 60 天没有任何活动后会被 GitHub 自动停用；
+#     高峰期也可能延迟最多约 1 小时。
+#
+# 等价的另一种做法：直接调 GitHub 的 Sync fork 接口
+#   POST /repos/evil000/ZWRT/merge-upstream   {"branch": "next"}
+# 那是网页按钮背后的同一个接口；这里用 git merge 是为了能先判断"上游有没有新东西"。
+name: Sync upstream and rebuild
+
+on:
+  schedule:
+    # 每周一 UTC 20:00（北京时间周一 04:00）。改成别的 cron 删掉这行即可。
+    - cron: "0 20 * * 0"
+  workflow_dispatch:
+    inputs:
+      build:
+        description: "同步后是否自动编译三机型"
+        type: boolean
+        default: true
+      devices:
+        description: "要编译的机型，逗号分隔（zte_g7615av5 / star_sg350h / zte_f7005mv3）"
+        type: string
+        default: "zte_g7615av5,star_sg350h,zte_f7005mv3"
+      force:
+        description: "上游没有新提交时也强制编译"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # 推送合并结果
+  actions: write    # dispatch 编译工作流
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: sync fxfall/ZWRT -> next
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # 完整历史：既要数提交数判断上游有没有新东西，也要生成 merge commit。
+          fetch-depth: 0
+          ref: next
+
+      - name: Fetch upstream
+        id: fetch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git remote remove upstream >/dev/null 2>&1 || true
+          git remote add upstream https://github.com/fxfall/ZWRT.git
+          git fetch --no-tags upstream next
+
+          HEAD_SHA="$(git rev-parse HEAD)"
+          UP_SHA="$(git rev-parse upstream/next)"
+          NEW="$(git rev-list --count HEAD..upstream/next)"
+
+          {
+            echo "head_sha=${HEAD_SHA}"
+            echo "upstream_sha=${UP_SHA}"
+            echo "new_commits=${NEW}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "HEAD      = ${HEAD_SHA}"
+          echo "upstream  = ${UP_SHA}"
+          echo "新提交数  = ${NEW}"
+
+          if [ "${NEW}" = "0" ]; then
+            echo "上游没有新提交，本次不做合并。"
+          else
+            echo "上游新增提交："
+            git log --oneline --no-decorate HEAD..upstream/next | head -20
+          fi
+
+      - name: Merge upstream into next
+        id: merge
+        shell: bash
+        env:
+          NEW_COMMITS: ${{ steps.fetch.outputs.new_commits }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+
+          if [ "${NEW_COMMITS}" = "0" ] && [ "${FORCE}" != "true" ]; then
+            echo "SYNCED=false" >> "$GITHUB_ENV"
+            echo "MERGED=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git merge --no-edit --no-ff upstream/next; then
+            echo "::error::合并上游出现冲突，需要手动处理（本地 git merge upstream/next）"
+            git status --short
+            git merge --abort || true
+            exit 1
+          fi
+
+          git push origin HEAD:next
+
+          echo "SYNCED=true" >> "$GITHUB_ENV"
+          echo "MERGED=true" >> "$GITHUB_OUTPUT"
+          echo "已推送："
+          git log --oneline -3
+
+      # 合并完成后显式触发编译：GITHUB_TOKEN 的推送不会自动触发其他 workflow。
+      - name: Dispatch build workflows
+        if: steps.merge.outputs.merged == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ github.event_name == 'schedule' || inputs.build }}
+          DEVICES: ${{ inputs.devices || 'zte_g7615av5,star_sg350h,zte_f7005mv3' }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ "${BUILD}" != "true" ]; then
+            echo "BUILD=false，跳过编译（同步已完成）"
+            exit 0
+          fi
+
+          declare -A WF=(
+            [zte_g7615av5]=build-g7615av5.yml
+            [star_sg350h]=build-sg350h.yml
+            [zte_f7005mv3]=build-f7005mv3.yml
+          )
+
+          for dev in $(printf '%s' "${DEVICES}" | tr ',' ' '); do
+            dev="$(printf '%s' "${dev}" | tr -d '[:space:]')"
+            [ -n "${dev}" ] || continue
+            wf="${WF[${dev}]:-}"
+            if [ -z "${wf}" ]; then
+              echo "::warning::未知机型 ${dev}，跳过"
+              continue
+            fi
+
+            code="$(curl -sS -o /tmp/dispatch.out -w '%{http_code}' \
+              -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${REPO}/actions/workflows/${wf}/dispatches" \
+              -d '{"ref":"next","inputs":{"packages":"","extra_feeds":"","make_jobs":"","extra_config":""}}')"
+
+            if [ "${code}" = "204" ]; then
+              echo "已触发 ${dev} → ${wf}"
+            else
+              echo "::error::触发 ${wf} 失败 (HTTP ${code})"
+              cat /tmp/dispatch.out || true
+              exit 1
+            fi
+          done

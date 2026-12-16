@@ -18,7 +18,8 @@ your-fork/
 │   ├── build-zte-onu.yml     # 复用核心（workflow_call，不在 Actions 列表里出现）
 │   ├── build-g7615av5.yml    # 薄壳：ZTE G7615AV5
 │   ├── build-sg350h.yml      # 薄壳：STAR SG350H
-│   └── build-f7005mv3.yml    # 薄壳：ZTE F7005MV3
+│   ├── build-f7005mv3.yml    # 薄壳：ZTE F7005MV3
+│   └── sync-upstream.yml     # 定时同步上游 fxfall/ZWRT 并自动触发编译
 ├── config/
 │   ├── g7615av5.config       # 与 OpenWrt 自带的 config/Config-*.in 同目录，文件名不冲突
 │   ├── sg350h.config
@@ -89,9 +90,12 @@ Actions → 选机型（Build ImmortalWrt (ZTE G7615AV5) / (STAR SG350H) / (ZTE 
    `zwrt-zte-zx279133-zte_f7005mv3-25.12-SNAPSHOT-a8107b55-20261209-071530-squashfs-sysupgrade.bin`
    （`next` 把 `VERSION_DIST` 默认值改成了 `ZWRT`，所以前缀从 `immortalwrt-` 变成 `zwrt-`；
    `master` 上的旧产物仍是 `immortalwrt-`）；
-2. 生成 `SHA256SUMS`；
-3. 以 `<机型>-<版本号>-<短SHA>-<时间戳>` 为 tag 创建 GitHub Release，把 `out/*` 作为**公开资产**上传；
-4. 同时保留 Actions artifact（30 天）作为备份。
+2. 另外复制一份**在线升级专用**的镜像 `zwrt-<机型>-r<revision>.bin`
+   （内容与上面的 sysupgrade 包完全相同，只是文件名带 revision）；
+   `luci-app-fwupdate` 只认这种名字，详见 [## 14. 固件在线升级](#14-固件在线升级luci-app-fwupdate)；
+3. 生成 `SHA256SUMS`；
+4. 以 `<机型>-<版本号>-<短SHA>-<时间戳>` 为 tag 创建 GitHub Release，把 `out/*` 作为**公开资产**上传；
+5. 同时保留 Actions artifact（30 天）作为备份。
 
 Release 资产公开可下、无需登录，建议用多线程（否则单连接常被 Azure 限到几十 KB/s）：
 
@@ -115,8 +119,11 @@ aria2c -x16 -s16 -k1M \
 | **机型默认** | `ZTE_ONU_COMMON_PACKAGES`（`dnsmasq-full`、`ip-full`、`ip-bridge`、`mdio-tools`、`i2c-tools`、`kmod-usb-storage/-uas/-loop`、`openssh-sftp-server`、`luci-theme-bootstrap/-design`、`luci-i18n-zte-*-zh-cn` 等）+ 各机型的设备增量（G7615AV5 另带 MT7916 Wi-Fi 与 2.5G 交换机相关包，见下） | ✅ `-包名`（但 `-ubi-utils` 会让 `ZTE_SEPARATE_INITRAMFS` 变 n，initramfs 就没了） |
 | **可选项** | `packages` 输入 | ✅ |
 
-所以「默认空」= **不再默认塞 `luci-app-zte-iptv / fwupdate / luci-app-lxc / luci-app-prism`**；
+所以「默认空」= **不再默认塞 `luci-app-zte-iptv / luci-app-lxc / luci-app-prism`**；
 `luci-app-zte-pon`、`luci-app-zte-sqm` 这些是 `Config.in` 强制项，仍然在。
+
+例外：`luci-app-fwupdate` + `fwupdate`（固件在线升级）现在写进了三份 `config/<机型>.config`，
+属于**基线自带**，不用再在 `packages` 里填（见 [## 14. 固件在线升级](#14-固件在线升级luci-app-fwupdate)）。
 
 想更小一点，可以把 `packages` 填成这一行（去掉主题/中文语言包/USB 存储/sftp）：
 
@@ -246,12 +253,14 @@ extra_feeds : src-git zte_mesh https://github.com/cnleen9/luci-app-zte-mesh.git
 - 仓库地址：`cnleen9/luci-app-zte-mesh` 是活的（`Leenshady/luci-app-zte-mesh` 会重定向到它）；
   他们文档里的 `cnjn/zte-mesh` 是旧 fork，别用。想固定版本就在 URL 后加 `^<40 位 sha>`。
 
-想固定带上、不依赖输入框，就直接写进 `config/<机型>.config`：
+想固定带上、不依赖输入框，就直接写进 `config/<机型>.config`（下面两行已经在里面了）：
 
 ```conf
 CONFIG_PACKAGE_luci-app-fwupdate=y
 CONFIG_PACKAGE_fwupdate=y
 ```
+
+在线升级的完整说明见 [## 14. 固件在线升级](#14-固件在线升级luci-app-fwupdate)。
 
 ### 建议加什么（按必要性）
 
@@ -364,7 +373,8 @@ build.config / packages-*.txt
 - feeds 从仓库 `feeds.conf.default` 读，pin 变了 `dl` 缓存自动换 key，不用手改；
 - 上游 `.github/workflows/zwrt-ci-gate.yml` 只在**推到 `master`** 或对 `master` 的 PR、且触及 `target/linux/zte/**` 等路径时跑；
   它不会在 `next` 上自动跑（`next` 上只保留 `workflow_dispatch` 手动触发）。我们的文件不会触发它。
-- 上游默认分支是 `next`，同步请针对分支操作，别在主页面点 “Sync fork” 的 *Discard commits*。
+- 上游默认分支是 `next`，同步请针对分支操作，别在主页面点 “Sync fork” 的 *Discard commits*；
+- 想彻底自动化，用 `sync-upstream.yml`（定时合并上游 + 自动编译），见 [## 15. 定时同步上游 + 自动编译](#15-定时同步上游--自动编译)。
 
 ## 11. 常见失败
 
@@ -378,6 +388,9 @@ build.config / packages-*.txt
 | `请求的包未被选中` | 包名错、feed 缺，或与仓库自带包重名（如 `luci-app-lxc`） |
 | `kernel 超过分区上限` / `kernel 不是裸 FIT` / `槽头 rootfs_size != 0` | 设备模板或 config 被改，立刻停下 |
 | `在产物 manifest 里不存在` | 构建成功但没装进去（同名包冲突 / 被 defconfig 丢弃），看 `packages-missing.txt` |
+| `无法得到合法的固件 revision` | 浅克隆导致 `getver.sh` 数不出提交数。核心已改 `fetch-depth: 0`；仍失败说明当前分支没有上游跟踪分支，检查 `git branch --set-upstream-to=origin/next` |
+| `version.buildinfo 不是合法 revision` | 同上，或构建时源码树被改动；`version.buildinfo` 必须与构建前算出的 revision 一致 |
+| LuCI 里看不到更新提示 | 先看 Release 里有没有 `zwrt-<机型>-r<rev>.bin`；再看路由器的 `/etc/config/fwupdate` 里 `repo` / `asset_match` 对不对；最后点一次「立即检查」 |
 | OOM / 超时 | `make_jobs` 设 2 或 3，减少插件，或用 self-hosted runner |
 
 ## 12. 历史审核记录（2026-12-01，run 46676727445）
@@ -463,3 +476,118 @@ git push --force-with-lease origin next
 在 `next` 上位置和 `KERNEL_SIZE`（32256 / 16384 / 16384 KiB）都没变，预检不用改。
 
 **换基线就等于换内核**：`next` 编出来的包不要直接拿去刷现网机器，先 `sysupgrade -T` + 实机预演。
+
+## 14. 固件在线升级（luci-app-fwupdate）
+
+三份 `config/*.config` 默认已经带上 `luci-app-fwupdate` + `fwupdate`（两个包都很小），
+所以新编译的固件在 LuCI 里就有「系统 → 固件更新」这一页。
+
+### 14.1 它凭什么判断"有没有新版本"
+
+1. **固件自报版本号**：`/etc/openwrt_release` 里的 `DISTRIB_REVISION`，形如
+   `r38714-a43dffdec3`。`r` 后面的数字 = 这次构建的源码树里有多少个提交，
+   数字越大越新；后面是提交短 SHA。
+2. **去 GitHub 找 Release**：`https://api.github.com/repos/evil000/ZWRT/releases`，
+   从最新往下找，找**第一个**带镜像、且镜像名里含本机型名的那个。
+3. **镜像名必须以 `-<revision>.bin` 结尾**（上游 `fwupdate.uc` 的正则
+   `-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$`），例如
+   `zwrt-zte_g7615av5-r38714-a43dffdec3.bin` —— 这就是 workflow 额外多发的那份"在线升级镜像"。
+4. **比数字**：Release 里的 `r` 数字 > 固件自己的数字 → 状态变 `available`，
+   LuCI 概览页出现 "A new firmware has been released"，固件更新页出现"下载并安装"按钮。
+
+### 14.2 从"编译"到"页面提示更新"的完整链路
+
+```text
+上游 fxfall/ZWRT 有新提交
+   ↓  定时任务 sync-upstream.yml（或你手动 Sync fork / 合并）
+本仓库 next 变新（提交数 +N）
+   ↓  Actions: Build ... （手动 workflow_dispatch，或定时任务自动 dispatch）
+编译完成 → 发一个 Release：<机型>-<版本>-<SHA>-<时间>
+   资产里多一份 zwrt-<机型>-r<新提交数>-<新SHA>.bin   ← 在线升级认的是这一份
+   ↓
+路由器上的 fwupdate 守护进程去查（每天一次，开机 5~15 分钟后第一次；也可手动点"立即检查"）
+   ↓ 查到 Release 的 revision 数字比本机大
+LuCI 概览页弹提示 → 系统 → 固件更新 → "下载并安装"
+   ↓ 下载（按 GitHub 发布的 sha256 校验）→ sysupgrade --test 预检 → sysupgrade 安装 → 重启
+```
+
+**必须两步都做完，页面才会有提示：**
+
+| 步骤 | 没做会怎样 |
+|---|---|
+| ① 同步上游（`next` 变新） | Release 还是旧的，版本号不变，页面永远显示"已是最新" |
+| ② 编译并发布 Release | **页面不会有任何更新提示** —— 没有新 Release，路由器查不到新的 revision |
+| ③ 路由器查一次 | Release 有了，但页面仍显示上次查的结果；去「系统 → 固件更新」点**立即检查**即可 |
+
+补充：
+
+- **同一个源码重复编译不会提示升级**：revision 数字一样，页面显示"已是最新"。
+  每同步一次上游（哪怕上游只多一个无关提交）数字都会变，所以自动流程下每次都有"新版本"。
+- **升级默认保留配置**：弹窗里 "Keep settings and retain the current configuration"
+  默认是勾上的，勾着走 `sysupgrade <image>`（**不加 `-n`**），配置、密码、宽带设置都保留。
+  **不要手动取消这个勾选**。
+- 升级前会先 `sysupgrade --test` 预检，镜像不匹配会直接报错，不会刷坏。
+
+### 14.3 路由器上的设置
+
+首次启动时，CI 生成的 `/etc/uci-defaults/99-fwupdate-repo` 会写好 `/etc/config/fwupdate`：
+
+```text
+option repo 'evil000/ZWRT'          # 去哪个仓库找 Release
+option asset_match 'zte_g7615av5'   # 只认本机型的镜像（一仓三机型时必需）
+option auto_check '1'               # 每天自动查一次
+```
+
+也可以在 LuCI → 系统 → 固件更新 → 设置里改：
+
+| 项 | 说明 |
+|---|---|
+| Check automatically | 关掉就只在你点"立即检查"时查 |
+| GitHub repository | 包里默认是 `cnjn/immortalwrt`，**必须改成 `evil000/ZWRT`** |
+| Device name in the image file | 一仓多机型时填机型名：`zte_g7615av5` / `star_sg350h` / `zte_f7005mv3` |
+| Download mirror | 下载前缀，如 `https://ghfast.top/`；sha256 仍按 GitHub 发布的摘要校验 |
+| Proxy | HTTP 代理，例 `http://192.168.5.2:7890`（国内访问 GitHub API 慢/失败时填） |
+
+命令行排查：
+
+```bash
+fwupdate status     # 现在是什么状态（JSON）
+fwupdate check      # 立刻去 GitHub 查一次
+fwupdate download   # 只下载并校验，不安装
+fwupdate verify     # sysupgrade --test 预检
+```
+
+### 14.4 为此做的三处改动（都在上游之外，风险可控）
+
+| 改动 | 为什么必须改 |
+|---|---|
+| `actions/checkout` 改 `fetch-depth: 0`，构建前算出 revision 并写进源码根的 `version` 文件 | 浅克隆会让 `scripts/getver.sh` 算出 `r0-<hash>`，提交数恒为 0，永远判断不出新版本（官方教程里的 `clone --depth=1` 也有这个问题） |
+| Release 额外发一份 `zwrt-<机型>-r<rev>.bin` | fwupdate 只认 `-<revision>.bin` 结尾的资产，`-squashfs-sysupgrade.bin` 它匹配不上 |
+| `package/utils/fwupdate/files/fwupdate.uc` 增加 `asset_match` 选项 | GitHub 的 `releases/latest` 不分机型，三机型共用一个仓库时会拿到别的机型的 Release；设了 `asset_match` 后会从新到旧逐个找本机型的镜像 |
+
+> `asset_match` 是我们给上游 `fwupdate` 加的**小改动**（上游本身没有）。
+> 上游哪天自己改了这个文件，合并时留意一下这一段即可，冲突面很小。
+
+## 15. 定时同步上游 + 自动编译
+
+GitHub 网页上的 **"Sync fork" 按钮只能手动点**，GitHub 没有官方的"定时同步 fork"开关。
+我们自己加了一个定时工作流 `.github/workflows/sync-upstream.yml` 来做同样的事：
+
+| 项 | 值 |
+|---|---|
+| 触发 | 每周一 UTC 20:00（北京时间周一 04:00）；也可以在 Actions 里手动 Run workflow |
+| 同步 | 拉 `upstream/next` → 没有新提交就直接结束 → 有新提交就 `git merge --no-ff upstream/next` 并推回 `next` |
+| 编译 | 合并成功后自动 dispatch 三个机型的 build 工作流，编译完自动发 Release |
+| 参数 | 手动运行时可选：编哪几台（`devices`）、上游没变也编（`force`）、只同步不编译（`build=false`） |
+
+要点：
+
+- 定时任务跑在**默认分支**上，本仓库默认分支是 `next` ✓；
+- GitHub 的定时任务在仓库 60 天没有任何活动后会被自动停用；高峰期也可能延迟最多约 1 小时；
+- 用 `GITHUB_TOKEN` 推送**不会**触发仓库里其它 workflow（GitHub 的防递归机制），
+  所以编译是脚本里显式 dispatch 的，不是靠 push 顺带触发；
+- 合并冲突时 workflow 会失败并提示，需要本地 `git merge upstream/next` 手工解决；
+- 想关掉定时编译：删掉 `sync-upstream.yml` 里的 `schedule:` 段，或把 `build` 默认改成 `false`；
+- 等价的手动做法：网页 `/branches` 对 `next` 点 **Sync fork → Update branch**，
+  然后去 Actions 手动 Run workflow 编译。
+

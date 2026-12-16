@@ -276,6 +276,10 @@ return view.extend({
 		o = s.option(form.Value, 'repo', _('GitHub repository'));
 		o.placeholder = 'cnjn/immortalwrt';
 
+		o = s.option(form.Value, 'asset_match', _('Device name in the image file'),
+			_('Only accept images whose file name contains this text. Leave empty when the repository publishes one device only.'));
+		o.placeholder = 'zte_g7615av5';
+
 		o = s.option(form.Value, 'mirror', _('Download mirror'),
 			_('Put in front of the image URL, for a GitHub mirror that is reachable from here. The image is still checked against the SHA-256 that GitHub publishes.'));
 		o.placeholder = 'https://ghfast.top/';

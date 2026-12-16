@@ -82,12 +82,23 @@ jobs:
       EXTRA_FEEDS: ${{ inputs.extra_feeds }}
       EXTRA_CONFIG: ${{ inputs.extra_config }}
       MAKE_JOBS: ${{ inputs.make_jobs }}
+      # ccache 官方避坑项（见 fxfall/ZWRT issue #269 第 4 节）：
+      #   COMPILERCHECK=content  交叉工具链每次重建，按内容哈希而不是 mtime 校验，
+      #                           否则命中率为 0；
+      #   SLOPPINESS              放开宏/时区/语言相关的误判；
+      #   MAXSIZE                 单份缓存上限。仓库免费缓存总额 10 GB，
+      #                           三个机型各留一份，所以按 2G 封顶而不是官方的 4G。
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      CCACHE_MAXSIZE: 2G
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          # 完整历史：scripts/getver.sh 要用 git 数提交数来生成固件 revision，
+          # 浅克隆会得到 r0-<hash>（提交数恒为 0），在线升级将永远判断不出新版本。
+          fetch-depth: 0
 
       - name: Free disk space
         # 固定到 v1.3.1 的 commit，避免 @main 漂移
@@ -121,6 +132,36 @@ jobs:
           FWVER="$(grep -oE 'releases/[0-9]+\.[0-9]+-SNAPSHOT' include/version.mk 2>/dev/null | head -1 | cut -d/ -f2 || true)"
           [ -n "${FWVER}" ] || FWVER="25.12-SNAPSHOT"
 
+          # 固件 revision：和 include/toplevel.mk 里 scripts/getver.sh 的输出一致，
+          # 也就是写进 /etc/openwrt_release 的 DISTRIB_REVISION。
+          # getver.sh 依赖「当前分支有上游跟踪分支」来算出 merge-base，
+          # checkout 后如果 @u 不在，先把 origin/<branch> 设成跟踪分支。
+          git branch --set-upstream-to="origin/${GITHUB_REF_NAME}" HEAD >/dev/null 2>&1 || true
+          REVISION="$(bash scripts/getver.sh 2>/dev/null || true)"
+
+          if ! printf '%s' "${REVISION}" | grep -qE '^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$'; then
+            # 兜底：git 数不出 merge-base 时，用「REBOOT 之后的提交数 + 短 SHA」自己算
+            CNT="$(git rev-list --count ee53a240ac902dc83209008a2671e7fdcf55957a..HEAD 2>/dev/null || true)"
+            HASH="$(git rev-parse --short=10 HEAD)"
+            if printf '%s' "${CNT}" | grep -qE '^[0-9]+$'; then
+              REVISION="r${CNT}-${HASH}"
+              echo "getver.sh 给不出合法 revision，改用兜底算法: ${REVISION}"
+            fi
+          fi
+
+          if ! printf '%s' "${REVISION}" | grep -qE '^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$'; then
+            echo "ERROR: 无法得到合法的固件 revision（当前值: '${REVISION}'）"
+            echo "提示: 需要完整 git 历史（fetch-depth: 0）且当前分支要有上游跟踪分支。"
+            echo "      revision 决定在线升级能否比较新旧固件，这里失败必须先修好。"
+            exit 1
+          fi
+
+          # 把 revision 固定下来：scripts/getver.sh 优先读源码根的 version 文件，
+          # 写了它，构建时 include/toplevel.mk 拿到的 REVISION 就是这个值。
+          # 这样 /etc/openwrt_release 的 DISTRIB_REVISION、version.buildinfo、
+          # 以及 Release 里的 OTA 资产名三者完全一致。
+          printf '%s\n' "${REVISION}" > version
+
           SRC_SHA="$(git rev-parse --short=8 HEAD)"
           FULL_SHA="$(git rev-parse HEAD)"
           BUILD_TS="$(date -u +%Y%m%d-%H%M%S)"
@@ -134,6 +175,7 @@ jobs:
             echo "BUILD_TS=${BUILD_TS}"
             echo "BUILD_ID=${BUILD_ID}"
             echo "REL_TAG=${REL_TAG}"
+            echo "REVISION=${REVISION}"
           } >> "$GITHUB_ENV"
 
           {
@@ -142,6 +184,7 @@ jobs:
             echo "fwver=${FWVER}"
             echo "full_sha=${FULL_SHA}"
             echo "build_ts=${BUILD_TS}"
+            echo "revision=${REVISION}"
           } >> "$GITHUB_OUTPUT"
 
           echo "== build identity =="
@@ -150,6 +193,7 @@ jobs:
           echo "BUILD_TS = ${BUILD_TS}"
           echo "BUILD_ID = ${BUILD_ID}"
           echo "REL_TAG  = ${REL_TAG}"
+          echo "REVISION = ${REVISION}"
 
       - name: Install build dependencies
         shell: bash
@@ -399,6 +443,30 @@ jobs:
             | sed 's/^CONFIG_DEFAULT_//; s/=y$//' | sort | tr '\n' ' ' || true
           echo
 
+          # 固件在线升级（fwupdate）的首次启动预设。
+          # 包里默认的仓库是 cnjn/immortalwrt，必须改成我们自己的仓库；
+          # asset_match 用来在一仓多机型时只认本机型的镜像（fwupdate.uc 里新增的选项）。
+          # 这里生成的是构建产物，不入库；/etc/config/fwupdate 是 conffile，
+          # 升级保留配置时会保留我们写进去的值。
+          if grep -q '^CONFIG_PACKAGE_luci-app-fwupdate=y$' .config; then
+            mkdir -p files/etc/uci-defaults
+            cat > files/etc/uci-defaults/99-fwupdate-repo <<EOF
+          #!/bin/sh
+          # 由 CI 生成：把固件在线升级指向本仓库的 GitHub Releases。
+          [ -x /usr/sbin/fwupdate ] || exit 0
+          uci -q get fwupdate.main >/dev/null 2>&1 || exit 0
+          uci set fwupdate.main.repo='${GITHUB_REPOSITORY}'
+          uci set fwupdate.main.asset_match='${DEVICE}'
+          uci commit fwupdate
+          exit 0
+          EOF
+            chmod +x files/etc/uci-defaults/99-fwupdate-repo
+            echo "== fwupdate preset =="
+            cat files/etc/uci-defaults/99-fwupdate-repo
+          else
+            echo "== fwupdate 未启用，跳过预设 =="
+          fi
+
           # 构建前软校验：请求的包在 .config 里必须被选中；被 Config.in 强制 select
           # 的项取消不掉，只告警。产物层面是否真的装进去，构建后用 manifest 再校验。
           if [ -s requested-packages.txt ]; then
@@ -423,6 +491,10 @@ jobs:
       - name: Download source packages
         run: |
           make download -j"${JOBS}" || make download -j1
+          # 官方教程的做法：删掉下载失败留下的空/残缺文件，
+          # 否则它们会被一起缓存进 dl/，下次构建还在。
+          find dl -size -1024c -exec rm -f {} +
+          echo "dl files: $(find dl -type f | wc -l)"
 
       - name: Build firmware
         run: |
@@ -570,6 +642,23 @@ jobs:
           echo "== 请求取消但仍存在（被强制依赖）=="
           cat out/packages-not-removed.txt || true
 
+          # 基线包校验：config 里打开的在线升级组件必须真的进镜像。
+          # （config 写的是 CONFIG_PACKAGE_luci-app-fwupdate=y，如果它被同名包
+          #   冲突静默丢掉，固件里就既没有页面也没有后台守护。）
+          : > out/base-missing.txt
+          for p in fwupdate luci-app-fwupdate; do
+            if grep -q "^CONFIG_PACKAGE_${p}=y$" .config \
+               && ! grep -qxF "${p}" /tmp/installed.names; then
+              echo "${p}" >> out/base-missing.txt
+            fi
+          done
+          if [ -s out/base-missing.txt ]; then
+            echo "== config 里打开但产物里没有的基线包（会失败）=="
+            cat out/base-missing.txt
+          else
+            echo "== 基线包检查通过 =="
+          fi
+
       - name: Collect firmware
         if: success()
         env:
@@ -595,6 +684,40 @@ jobs:
                 mv "$f" "out/${b%-initramfs.itb}-${BUILD_ID}-initramfs.itb" ;;
             esac
           done
+
+          # 在线升级（luci-app-fwupdate）用的镜像。
+          # fwupdate.uc 只认以 "-<revision>.bin" 结尾的资产（正则
+          #   -(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$），
+          # "-squashfs-sysupgrade.bin" 这种名字它匹配不上，也就永远提示不了更新。
+          # revision 取自构建产物 version.buildinfo（= scripts/getver.sh 的输出，
+          # 和固件 /etc/openwrt_release 里的 DISTRIB_REVISION 同一个来源），
+          # 所以资产名和固件自报的版本永远对得上。
+          REVBUILT=""
+          if [ -f bin/targets/zte/zx279133/version.buildinfo ]; then
+            REVBUILT="$(tr -d '\r\n' < bin/targets/zte/zx279133/version.buildinfo)"
+          fi
+
+          if ! printf '%s' "${REVBUILT}" | grep -qE '^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$'; then
+            echo "ERROR: version.buildinfo 不是合法 revision: '${REVBUILT}'"
+            echo "提示: 浅克隆（fetch-depth: 1）会得到 r0-<hash>，在线升级就废了。"
+            exit 1
+          fi
+
+          if [ "${REVBUILT}" != "${REVISION}" ]; then
+            echo "ERROR: version.buildinfo(${REVBUILT}) 与构建前算出的 revision(${REVISION}) 不一致"
+            echo "提示: OTA 资产名必须和固件自报的 DISTRIB_REVISION 一致，否则在线升级判断不了新旧。"
+            exit 1
+          fi
+          echo "OTA revision = ${REVBUILT}"
+
+          SYSUP="$(ls out/*-squashfs-sysupgrade.bin 2>/dev/null | head -1 || true)"
+          if [ -z "${SYSUP}" ]; then
+            echo "ERROR: out/ 里找不到 *-squashfs-sysupgrade.bin，无法生成在线升级镜像"
+            exit 1
+          fi
+          OTA_NAME="zwrt-${DEVICE}-${REVBUILT}.bin"
+          cp -v "${SYSUP}" "out/${OTA_NAME}"
+          echo "OTA asset = ${OTA_NAME}"
 
           # 校验和。排除生成中的 SHA256SUMS 自身，以及构建自带的 sha256sums
           # （后者记录的是改名前 / bin/targets 下的文件名，对发布资产已无意义；
@@ -630,7 +753,13 @@ jobs:
             echo "提示：常见原因是同名包冲突（例如 luci-app-lxc）或包被 defconfig 丢弃。"
             exit 1
           fi
-          echo "OK: 请求的包都已在产物 manifest 中"
+          if [ -s out/base-missing.txt ]; then
+            echo "ERROR: 下列基线包在 config 里是开的，但产物 manifest 里没有:"
+            cat out/base-missing.txt
+            echo "提示：多半是同名包冲突导致 CONFIG_PACKAGE_xxx 被静默丢弃。"
+            exit 1
+          fi
+          echo "OK: 请求的包与基线包都已在产物 manifest 中"
 
       # 构建成功且 Package gate 通过后，把带版本标识的固件发到 Release。
       # 资产为公开下载，可直接 aria2c -x16 拉取，不受 Actions artifact 的限速/登录影响。
@@ -649,6 +778,8 @@ jobs:
             echo "- 源码: \`${FULL_SHA}\`"
             echo "- 构建时间 (UTC): \`${BUILD_TS}\`"
             echo "- Build ID: \`${BUILD_ID}\`"
+            echo "- 固件 revision: \`${REVISION}\`"
+            echo "- 在线升级镜像: \`zwrt-${DEVICE}-${REVISION}.bin\`（LuCI → 系统 → 固件更新）"
             echo "- Actions: [#${{ github.run_number }}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
             echo
             echo "请求插件:"
