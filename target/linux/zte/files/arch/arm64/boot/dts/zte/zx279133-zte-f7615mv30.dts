@@ -281,7 +281,7 @@
 
 /* OEM drives the optical management bus with SoC I2C1 on pads p0-8 (SCL) /
  * p0-9 (SDA). That controller is disabled in the shared dtsi, so bit-bang the
- * same two pads here; p0-7 (gpio0.8) is left free for the 2.5G PHY reset. */
+ * same two pads here (shared dtsi default p0-6/p0-7 are unused on MV30). */
 &pon_i2c {
 	scl-gpios = <&gpio0 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 	sda-gpios = <&gpio0 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
@@ -304,9 +304,13 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&mdio0_pins>;
 	/* RTL8221B-VB-CG @ MDIO0 PHY1, C45 (PHY ID 0x001CC849, verified live).
-	 * reset-gpios follows the sibling board and still needs confirmation
-	 * against this vid's OEM power/driver table. */
-	reset-gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
+	 * Although vid=83 F7615MV30 is Architecture A (no ZX279201/SSP0), its
+	 * 2.5G PHY_RST uses GPIO16 = gpio1.0 (p1-1, active-low) as on G7615V2;
+	 * gpio1's gpio-ranges automatically muxes p1-1 to GPIO via pinctrl.
+	 * U-Boot P1N19 leaves GPIO16 high (masking the stale gpio0.8 value),
+	 * whereas U-Boot P1N22 leaves GPIO16 output-low, holding the PHY in
+	 * reset until Linux pulses it (50 ms low / 300 ms post-release). */
+	reset-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
 	reset-delay-us = <50000>;
 	reset-post-delay-us = <300000>;
 	phy_25g: ethernet-phy@1 {
