@@ -222,6 +222,8 @@ const state = {
 	ip: '',
 	lan_static_ip: '',
 	lan_proto: 'static',
+	fallback_ll_ip: '',
+	last_ll_check_mono: 0,
 	role: 'controller',
 	pair_mode: 'idle',
 	pair_until: 0,
@@ -325,6 +327,16 @@ function record_pair_progress(step, brand, mac, stage, msg) {
 	push(state.pair_progress, item);
 	while (length(state.pair_progress) > 12)
 		shift(state.pair_progress);
+}
+
+function utf8_truncate(str, max_bytes) {
+	const s = '' + (str ?? '');
+	if (length(s) <= max_bytes)
+		return s;
+	let cut = max_bytes;
+	while (cut > 0 && (ord(s, cut) & 0xc0) == 0x80)
+		cut--;
+	return substr(s, 0, cut);
 }
 
 function derive_bh_ap_ssid(profile) {
@@ -820,16 +832,6 @@ function prune_roam_caches() {
 		if ((now - ts) > 120)
 			delete state.btm_cooldown[mac];
 	}
-}
-
-function utf8_truncate(str, max_bytes) {
-	const s = '' + (str ?? '');
-	if (length(s) <= max_bytes)
-		return s;
-	let cut = max_bytes;
-	while (cut > 0 && (ord(s, cut) & 0xc0) == 0x80)
-		cut--;
-	return substr(s, 0, cut);
 }
 
 function derive_vap_bssid_hex(base_mac, band_idx) {
@@ -1636,15 +1638,28 @@ function load_config() {
 		};
 	});
 
+	function uci_bool(v, def_val) {
+		if (v == null || v === '')
+			return def_val;
+		if (type(v) == 'bool')
+			return v;
+		const s = lc(trim('' + v));
+		if (s == '1' || s == 'true' || s == 'yes' || s == 'on')
+			return true;
+		if (s == '0' || s == 'false' || s == 'no' || s == 'off')
+			return false;
+		return def_val;
+	}
+
 	state.cfg = {
-		enabled: g.enabled == '1',
+		enabled: uci_bool(g.enabled, false),
 		arch_mode: g.arch_mode || 'zwrt_hybrid',
 		role_cfg: g.role || 'auto',
-		onboard_state: g.onboard_state || (g.enabled == '1' ? 'standalone' : 'unconfigured'),
+		onboard_state: g.onboard_state || (uci_bool(g.enabled, false) ? 'standalone' : 'unconfigured'),
 		controller_id: sanitize_hex_mac(g.controller_id || ''),
-		blind_plug_wan: g.blind_plug_wan != '0',
-		oem_direct_pair: g.oem_direct_pair != '0',
-		wps_gate_1905: g.wps_gate_1905 != '0',
+		blind_plug_wan: uci_bool(g.blind_plug_wan, true),
+		oem_direct_pair: uci_bool(g.oem_direct_pair, true),
+		wps_gate_1905: uci_bool(g.wps_gate_1905, true),
 		ssid: g.ssid || 'ZWRT',
 		key: g.key || '',
 		encryption: g.encryption || 'sae-mixed',
@@ -1654,33 +1669,33 @@ function load_config() {
 		ssid_5gh: g.ssid_5gh || '',
 		key_5gh: (g.key_5gh != null) ? g.key_5gh : null,
 		encryption_5gh: g.encryption_5gh || g.encryption_5g || g.encryption || 'sae-mixed',
-		hidden: g.hidden == '1',
-		smart_connect: g.smart_connect != '0',
+		hidden: uci_bool(g.hidden, false),
+		smart_connect: uci_bool(g.smart_connect, true),
 		tp_token_ssid: g.tp_token_ssid || '',
 		tp_al_mac: is_valid_mac_colon(lc(trim('' + (g.tp_al_mac || '')))) ? lc(trim('' + g.tp_al_mac)) : '',
 		tp_token_hist: (type(g.tp_token_hist) == 'array') ? g.tp_token_hist : (length(g.tp_token_hist || '') ? [ '' + g.tp_token_hist ] : []),
 		essid_suffix: g.essid_suffix || '-5G',
-		mlo_enable: g.mlo_enable != '0',
-		wifi5_compat: g.wifi5_compat == '1',
-		led_enabled: g.led_enabled != '0',
-		iot_enabled: g.iot_enabled == '1',
+		mlo_enable: uci_bool(g.mlo_enable, true),
+		wifi5_compat: uci_bool(g.wifi5_compat, false),
+		led_enabled: uci_bool(g.led_enabled, true),
+		iot_enabled: uci_bool(g.iot_enabled, false),
 		iot_ssid: g.iot_ssid || ((g.ssid || 'ZWRT') + '-IoT'),
 		iot_key: g.iot_key || '',
 		beacon_interval: +(g.beacon_interval || 100),
-		guest_enabled: g.guest_enabled == '1',
+		guest_enabled: uci_bool(g.guest_enabled, false),
 		guest_ssid: g.guest_ssid || 'ZWRT-Guest',
 		guest_key: g.guest_key || '',
 		guest_duration_hours: +(g.guest_duration_hours || 0),
-		ieee80211r: g.ieee80211r != '0',
+		ieee80211r: uci_bool(g.ieee80211r, true),
 		mobility_domain: g.mobility_domain || '4f57',
-		ft_over_ds: g.ft_over_ds == '1',
-		ieee80211k: g.ieee80211k != '0',
-		ieee80211v: g.ieee80211v != '0',
-		band_steer: g.band_steer != '0',
+		ft_over_ds: uci_bool(g.ft_over_ds, false),
+		ieee80211k: uci_bool(g.ieee80211k, true),
+		ieee80211v: uci_bool(g.ieee80211v, true),
+		band_steer: uci_bool(g.band_steer, true),
 		roam_rssi_2g: +(g.roam_rssi_2g || -78),
 		roam_rssi_5g: +(g.roam_rssi_5g || legacy_steer),
 		rssi_steer_threshold: +(g.roam_rssi_5g || legacy_steer),
-		roam_force: g.roam_force == '1',
+		roam_force: uci_bool(g.roam_force, false),
 		backhaul_mode: g.backhaul_mode || 'auto',
 		backhaul_band: g.backhaul_band || '5g',
 		backhaul_channel: g.backhaul_channel || '36',
@@ -1695,9 +1710,9 @@ function load_config() {
 		mesh_id: g.mesh_id || 'ZWRT-11S-BACKHAUL',
 		mesh_key: g.mesh_key || '',
 		mesh_rssi_threshold: +(g.mesh_rssi_threshold || -78),
-		woe_offload: g.woe_offload != '0',
+		woe_offload: uci_bool(g.woe_offload, true),
 		market_sign: g.market_sign || '8000',
-		mesh_v2: g.mesh_v2 == '1',
+		mesh_v2: uci_bool(g.mesh_v2, false),
 		acl_mode: (g.acl_mode in [ 'deny', 'allow' ]) ? g.acl_mode : 'disabled',
 		acl_macs: acl_macs,
 		client_aliases: client_aliases,
@@ -1865,6 +1880,66 @@ function tp_power_level_label(val) {
 }
 
 /* Compile & apply /etc/config/wireless with signature diffing & 45s Anti-Lockout Timer (R2-046..R2-052, R2-086) */
+/* ucode does not hoist functions: keep these above apply_local_wireless() */
+function is_wireless_bridge_port(ifname) {
+	if (ifname == 'mesh0' || ifname == 'bat0' || index(ifname, '.sta') > 0)
+		return true;
+	for (let pfx in [ 'zmesh_', 'apcli', 'ra', 'phy', 'wlan', 'ath', 'mld', 'wds' ]) {
+		if (index(ifname, pfx) == 0)
+			return true;
+	}
+	return access(`/sys/class/net/${ifname}/phy80211`) ||
+	       access(`/sys/class/net/${ifname}/wireless`);
+}
+
+function detect_controller_wired_port() {
+	const ctrl_hex = sanitize_hex_mac(state.controller_id);
+	if (length(ctrl_hex) != 12)
+		return null;
+
+	const raw = readfile('/sys/class/net/br-lan/brforward');
+	if (!raw || length(raw) < 16)
+		return null;
+
+	const m0 = hex(substr(ctrl_hex, 0, 2));
+	const m1 = hex(substr(ctrl_hex, 2, 2));
+	const m2 = hex(substr(ctrl_hex, 4, 2));
+	const m3 = hex(substr(ctrl_hex, 6, 2));
+	const m4 = hex(substr(ctrl_hex, 8, 2));
+	const m5 = hex(substr(ctrl_hex, 10, 2));
+
+	let fdb_port = -1;
+	let age_jiffies = 999999;
+	for (let off = 0; off + 16 <= length(raw); off += 16) {
+		if (ord(raw, off + 7) != 0)
+			continue;
+		if (ord(raw, off) == m0 && ord(raw, off + 1) == m1 &&
+		    ord(raw, off + 2) == m2 && ord(raw, off + 3) == m3 &&
+		    ord(raw, off + 4) == m4 && ord(raw, off + 5) == m5) {
+			fdb_port = ord(raw, off + 6) | (ord(raw, off + 12) << 8);
+			age_jiffies = ord(raw, off + 8) |
+				      (ord(raw, off + 9) << 8) |
+				      (ord(raw, off + 10) << 16) |
+				      (ord(raw, off + 11) << 24);
+			break;
+		}
+	}
+	if (fdb_port <= 0 || age_jiffies > 850)
+		return null;
+
+	for (let bp in glob('/sys/class/net/br-lan/brif/*')) {
+		const pno = hex(trim(readfile(`${bp}/port_no`) || '0'));
+		if (pno != fdb_port)
+			continue;
+		const ifname = basename(bp);
+		if (is_wireless_bridge_port(ifname))
+			return null;
+		if (trim(readfile(`/sys/class/net/${ifname}/carrier`) || '0') == '1')
+			return ifname;
+	}
+	return null;
+}
+
 function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload) {
 	if (state.role == 'master')
 		return;
@@ -1887,11 +1962,25 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 			core_prof[k] = v;
 	}
 
-	const sig = sprintf('%s|%s|%s|%J|%J|%d|%d',
+	if (state.role == 'agent' && profile.backhaul_mode == 'auto' && !state.wired_bh_active) {
+		const wired_now = detect_controller_wired_port();
+		if (wired_now) {
+			state.last_ctrl_wired_ts = mono_time();
+			state.wired_bh_active = true;
+			state.wired_bh_port = wired_now;
+			state.wired_bh_type = (wired_now == 'fttr0') ? 'fttr' : 'wired';
+		}
+	}
+	const suppress_agent_wlbh = (state.role == 'agent' &&
+				     profile.backhaul_mode == 'auto' &&
+				     state.wired_bh_active);
+
+	const sig = sprintf('%s|%s|%s|%J|%J|%d|%d|%d',
 			    state.role, state.hal.name, join(',', radio_keys),
 			    core_prof, node_ov || {},
 			    state.sched_mute_all ? 1 : 0,
-			    state.sched_mute_guest ? 1 : 0);
+			    state.sched_mute_guest ? 1 : 0,
+			    suppress_agent_wlbh ? 1 : 0);
 	if (length(state.last_wireless_sig) > 0 && sig == state.last_wireless_sig) {
 		if (is_remote_push && state.role == 'agent') {
 			state.acked_cfg_ver = state.pending_cfg_ver;
@@ -1996,7 +2085,8 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 		const dis = ((node_ov?.[`${bkey}_disabled`] ?? node_ov?.[`${fb_bkey}_disabled`]) == '1') ? '1' : '0';
 		let chan = node_ov?.[`${bkey}_channel`] || node_ov?.[`${fb_bkey}_channel`] || r.channel || 'auto';
 		if (!bh_created && !is_5gh && r.band == profile.backhaul_band &&
-		    profile.backhaul_mode != 'wired' && profile.arch_mode != 'zte_oem_1905' && !use_em_bsta)
+		    profile.backhaul_mode != 'wired' && !suppress_agent_wlbh &&
+		    profile.arch_mode != 'zte_oem_1905' && !use_em_bsta)
 			chan = profile.backhaul_channel || '36';
 
 		const req_ht = node_ov?.[`${bkey}_htmode`] || node_ov?.[`${fb_bkey}_htmode`] || r.htmode;
@@ -2196,7 +2286,7 @@ function apply_local_wireless(profile, node_ov, is_remote_push, skip_wifi_reload
 
 		/* 4b. Standard EasyMesh 4-Addr bSTA (`zmesh_bsta`), 802.11s SAE, or 4-Addr WDS Backhaul */
 		if (!bh_created && !is_5gh && r.band == profile.backhaul_band &&
-		    profile.backhaul_mode != 'wired' &&
+		    profile.backhaul_mode != 'wired' && !suppress_agent_wlbh &&
 		    (profile.arch_mode != 'zte_oem_1905' || use_em_bsta)) {
 			if (use_em_bsta && r.supports_wds) {
 				bh_created = true;
@@ -2305,7 +2395,13 @@ function persist_agent_profile_uci(uci, prof) {
 			'mesh_id', 'mesh_key',
 			'mesh_rssi_threshold', 'woe_offload', 'acl_mode' ]) {
 		if (prof[k] != null) {
-			const v = (type(prof[k]) == 'boolean') ? (prof[k] ? '1' : '0') : ('' + prof[k]);
+			let v;
+			if (type(prof[k]) == 'bool')
+				v = prof[k] ? '1' : '0';
+			else if (prof[k] === 'true' || prof[k] === 'false')
+				v = (prof[k] === 'true') ? '1' : '0';
+			else
+				v = '' + prof[k];
 			uci.set('zte_mesh', 'global', k, v);
 		}
 	}
@@ -2512,65 +2608,6 @@ function confirm_agent_onboarding() {
 
 /* ---------------- Backhaul Loop Guard & Roaming Telemetry (R2-047..R2-051, S2-PRE-02/09/10) ---------------- */
 
-function is_wireless_bridge_port(ifname) {
-	if (ifname == 'mesh0' || ifname == 'bat0' || index(ifname, '.sta') > 0)
-		return true;
-	for (let pfx in [ 'zmesh_', 'apcli', 'ra', 'phy', 'wlan', 'ath', 'mld', 'wds' ]) {
-		if (index(ifname, pfx) == 0)
-			return true;
-	}
-	return access(`/sys/class/net/${ifname}/phy80211`) ||
-	       access(`/sys/class/net/${ifname}/wireless`);
-}
-
-function detect_controller_wired_port() {
-	const ctrl_hex = sanitize_hex_mac(state.controller_id);
-	if (length(ctrl_hex) != 12)
-		return null;
-
-	const raw = readfile('/sys/class/net/br-lan/brforward');
-	if (!raw || length(raw) < 16)
-		return null;
-
-	const m0 = hex(substr(ctrl_hex, 0, 2));
-	const m1 = hex(substr(ctrl_hex, 2, 2));
-	const m2 = hex(substr(ctrl_hex, 4, 2));
-	const m3 = hex(substr(ctrl_hex, 6, 2));
-	const m4 = hex(substr(ctrl_hex, 8, 2));
-	const m5 = hex(substr(ctrl_hex, 10, 2));
-
-	let fdb_port = -1;
-	let age_jiffies = 999999;
-	for (let off = 0; off + 16 <= length(raw); off += 16) {
-		if (ord(raw, off + 7) != 0)
-			continue;
-		if (ord(raw, off) == m0 && ord(raw, off + 1) == m1 &&
-		    ord(raw, off + 2) == m2 && ord(raw, off + 3) == m3 &&
-		    ord(raw, off + 4) == m4 && ord(raw, off + 5) == m5) {
-			fdb_port = ord(raw, off + 6) | (ord(raw, off + 12) << 8);
-			age_jiffies = ord(raw, off + 8) |
-				      (ord(raw, off + 9) << 8) |
-				      (ord(raw, off + 10) << 16) |
-				      (ord(raw, off + 11) << 24);
-			break;
-		}
-	}
-	if (fdb_port <= 0 || age_jiffies > 850)
-		return null;
-
-	for (let bp in glob('/sys/class/net/br-lan/brif/*')) {
-		const pno = hex(trim(readfile(`${bp}/port_no`) || '0'));
-		if (pno != fdb_port)
-			continue;
-		const ifname = basename(bp);
-		if (is_wireless_bridge_port(ifname))
-			return null;
-		if (trim(readfile(`/sys/class/net/${ifname}/carrier`) || '0') == '1')
-			return ifname;
-	}
-	return null;
-}
-
 function resolve_wireless_bh_ifname() {
 	if (access('/sys/class/net/zmesh_bsta'))
 		return 'zmesh_bsta';
@@ -2581,6 +2618,52 @@ function resolve_wireless_bh_ifname() {
 		if (access(`/sys/class/net/${fn}`))
 			return fn;
 	return '';
+}
+
+function compute_agent_fallback_ll_ip(mac_str) {
+	const parts = split(lc('' + (mac_str || '')), ':');
+	if (length(parts) != 6)
+		return '';
+	const a = hex(parts[4]);
+	const b = hex(parts[5]);
+	if (a == null || b == null)
+		return '';
+	return sprintf('169.254.%d.%d', 1 + (a % 254), 1 + (b % 254));
+}
+
+function maintain_agent_rescue_and_fibre_prio() {
+	const want_ll = (state.role == 'agent' && state.lan_proto == 'dhcp' &&
+			 !access(NET_PENDING_SENTINEL));
+	if (!want_ll) {
+		if (length(state.fallback_ll_ip) > 0) {
+			system(`ip addr del ${state.fallback_ll_ip}/16 dev br-lan >/dev/null 2>&1`);
+			state.fallback_ll_ip = '';
+			state.last_ll_check_mono = 0;
+		}
+		return;
+	}
+
+	/* Keep bridged PON fibre preferred over Ethernet if STP is active */
+	if (access('/sys/class/net/pon/brport/priority')) {
+		const cur_prio = trim(readfile('/sys/class/net/pon/brport/priority') || '');
+		if (cur_prio != '16')
+			writefile('/sys/class/net/pon/brport/priority', '16\n');
+	}
+
+	const now = mono_time();
+	const addr = compute_agent_fallback_ll_ip(state.br_mac);
+	if (!length(addr))
+		return;
+	if (length(state.fallback_ll_ip) > 0 && state.fallback_ll_ip != addr) {
+		system(`ip addr del ${state.fallback_ll_ip}/16 dev br-lan >/dev/null 2>&1`);
+		state.fallback_ll_ip = '';
+		state.last_ll_check_mono = 0;
+	}
+	if (state.fallback_ll_ip == addr && (now - state.last_ll_check_mono) < 15)
+		return;
+	state.last_ll_check_mono = now;
+	system(`ip -4 addr show dev br-lan 2>/dev/null | grep -q "inet ${addr}/" || ip addr add ${addr}/16 dev br-lan scope link 2>/dev/null`);
+	state.fallback_ll_ip = addr;
 }
 
 function check_backhaul_loop_guard() {
@@ -2598,6 +2681,7 @@ function check_backhaul_loop_guard() {
 			state.wired_bh_speed = +raw_spd;
 	}
 
+	const prev_wired = state.wired_bh_active;
 	const should_block = (wired_if != null) ||
 			     (state.wired_bh_active && (now - state.last_ctrl_wired_ts) <= 5);
 	state.wired_bh_active = should_block;
@@ -2605,6 +2689,16 @@ function check_backhaul_loop_guard() {
 		state.wired_bh_type = '';
 		state.wired_bh_port = '';
 		state.wired_bh_speed = 0;
+	}
+
+	const wired_changed = (should_block != prev_wired);
+	if (wired_changed && state.cfg.backhaul_mode == 'auto') {
+		state.mesh0_blocked = should_block;
+		apply_local_wireless(state.cfg, false);
+		npu_roam_flush('', '', true);
+		if (access('/sys/class/net/fttr0/device/fttr_flush_onu'))
+			writefile('/sys/class/net/fttr0/device/fttr_flush_onu', '255\n');
+		return;
 	}
 
 	const bh_if = resolve_wireless_bh_ifname();
@@ -7076,6 +7170,7 @@ function periodic_tick() {
 
 	prune_roam_caches();
 	check_backhaul_loop_guard();
+	maintain_agent_rescue_and_fibre_prio();
 
 	if (access(NET_PENDING_SENTINEL) && state.ip != '0.0.0.0') {
 		bus_call('zte.mesh.net', 'send', {
