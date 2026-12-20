@@ -9,6 +9,10 @@ DTC_FLAGS := $(filter-out -Wno-graph_child_address,$(DTC_FLAGS))
 KERNEL_LOADADDR := 0x80200000
 KERNEL_ENTRY := 0x80200000
 
+ZTE_WIFI_MESH_PACKAGES := \
+	prplmesh \
+	prplmesh-helper
+
 define Build/sr1010-firmware
 	$(STAGING_DIR_HOST)/bin/python3 \
 		$(TOPDIR)/target/linux/zte/mkfw/sr1010-mkfw.py \
@@ -37,6 +41,7 @@ define Build/zte-onu-firmware
 		"$@" "$@.new" \
 		--rootfs "$(IMAGE_ROOTFS)" \
 		$(if $(1),--slot-size $(1)) \
+		$(if $(filter dcmg150,$(ZTE_ONU_HEADER_LAYOUT)),--header-layout dcmg150) \
 		-v "$(VERSION_DIST) $(VERSION_NUMBER)" -p "$(DEVICE_MODEL)" && \
 	mv "$@.new" "$@"
 endef
@@ -45,7 +50,10 @@ define Build/zte-onu-kernel-slot
 	$(STAGING_DIR_HOST)/bin/python3 \
 		$(TOPDIR)/target/linux/zte/mkfw/zte-onu-mkfw.py \
 		"$@" "$@.new" \
-		$(if $(1),--slot-size $(1)) \
+		$(if $(word 1,$(1)),--slot-size $(word 1,$(1))) \
+		$(if $(word 2,$(1)),--slot-bounds $(word 2,$(1))) \
+		$(if $(word 3,$(1)),--extra-header-crc) \
+		$(if $(filter dcmg150,$(ZTE_ONU_HEADER_LAYOUT)),--header-layout dcmg150) \
 		-v "$(VERSION_DIST) $(VERSION_NUMBER)" -p "$(DEVICE_MODEL)" && \
 	mv "$@.new" "$@"
 endef
