@@ -1076,6 +1076,7 @@ apply_config() {
 	uci set "network.zte_iptv_wan_dev.ifname=${wan_dev}"
 	uci set "network.zte_iptv_wan_dev.vid=${vlan_id}"
 	uci set "network.zte_iptv_wan_dev.name=${wan_subif}"
+	uci set network.zte_iptv_wan_dev.mtu='1500'
 	uci set network.zte_iptv_wan_dev.rpfilter='0'
 	uci set network.zte_iptv_wan_dev.ipv6='0'
 	# Only set MAC onto pon.<VID> when pon.<VID> itself carries router L3/PPPoE dial (never in pure L2 bridge)
@@ -1091,6 +1092,7 @@ apply_config() {
 		uci set "network.zte_iptv_mcast_dev.ifname=${wan_dev}"
 		uci set "network.zte_iptv_mcast_dev.vid=${mcast_vlan}"
 		uci set "network.zte_iptv_mcast_dev.name=${mcast_subif}"
+		uci set network.zte_iptv_mcast_dev.mtu='1500'
 		uci set network.zte_iptv_mcast_dev.rpfilter='0'
 		uci set network.zte_iptv_mcast_dev.ipv6='0'
 		configure_8021q_pcp zte_iptv_mcast_dev "${mcast_prio}"
@@ -1556,7 +1558,7 @@ emit_status_json() {
 		opt60_prev="$(build_option60_payload_hex 2>/dev/null || true)"
 		opt60_act="$(get_active_opt60_hex 2>/dev/null || true)"
 		[ -n "${opt60_act}" ] || opt60_act="${opt60_prev}"
-		ubus_wan="$(ubus -S call network.interface.zte_iptv_wan status 2>/dev/null || true)"
+		ubus_wan="$(ubus -t 2 -S call network.interface.zte_iptv_wan status 2>/dev/null || true)"
 		if [ -n "${ubus_wan}" ] && [ -r /usr/share/libubox/jshn.sh ]; then
 			tmp_ubus="/tmp/.zte-iptv-ubus.$$"
 			(
