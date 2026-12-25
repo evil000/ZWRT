@@ -4,13 +4,16 @@
 // Look for a newer firmware among the GitHub releases of this build and
 // install it.
 //
-// A release is recognised by its image, whose name ends in the revision the
-// build reports in DISTRIB_REVISION, for example sr1010-owrt-r38035-d301503f3e.bin.
-// The number after the "r" counts the commits of the tree, so a larger number
-// is a newer firmware; the tag and the title of the release are free text.
+// Releases are scanned for an image that matches this device's model and whose
+// name ends in the revision the build reports in DISTRIB_REVISION, for example
+// zwrt-zte-zx279133-skyworth_sk-d840n-r38035-d301503f3e.bin. The number after
+// the "r" counts the commits of the tree, so a larger number is a newer
+// firmware; the tag and the title of the release are free text.
+// The model is taken from /tmp/sysinfo/board_name and /tmp/sysinfo/model, or
+// from the single keyword in UCI fwupdate.main.device_match when set.
 //
 //   fwupdate status              what is known, as JSON
-//   fwupdate check               ask GitHub for the latest release
+//   fwupdate check               ask GitHub for the latest release for this model
 //   fwupdate download            fetch and verify the image of that release
 //   fwupdate cancel              stop a running download
 //   fwupdate verify              check the downloaded image before installing
@@ -28,11 +31,10 @@
 //   ignore        revision that should not be announced any more
 //   asset_match   only accept images whose file name contains this text.
 //
-// "asset_match" is for repositories that publish several devices: the release
-// list of GitHub is not filtered by device, so the newest release of the
-// repository may well belong to another device. With "asset_match" set to the
-// device name, the releases are walked from the newest one and the first
-// release that carries a matching image is used.
+// "asset_match" is for repositories that publish several devices whose image
+// names do not follow the board/model name, e.g. "zwrt-zte_g7615av5-r...bin".
+// When set, it replaces the model matching above: only assets containing that
+// text are considered. Without it, images are matched by device model.
 
 'use strict';
 
@@ -45,6 +47,7 @@ const CHECK_FILE = STATE_DIR + '/check.json';
 const DOWNLOAD_FILE = STATE_DIR + '/download.json';
 const IMAGE = STATE_DIR + '/firmware.bin';
 const DEFAULT_REPO = 'cnjn/immortalwrt';
+const MAX_RELEASES = 100;
 const CHECK_INTERVAL = 86400;
 const RETRY_INTERVAL = 3600;
 
@@ -58,8 +61,74 @@ function config() {
 		api_url: s.api_url,
 		mirror: s.mirror,
 		proxy: s.proxy,
-		ignore: s.ignore,
-		asset_match: s.asset_match
+		device_match: s.device_match ? trim(s.device_match) : '',
+		asset_match: s.asset_match ? trim(s.asset_match) : '',
+		ignore: s.ignore
+	};
+}
+
+// Normalize board_name ("skyworth,sk-d840n"), model ("Skyworth SK-D840N") and
+// image names ("zwrt-zte-zx279133-skyworth_sk-d840n-r...bin") to the same form.
+function normalize_model(s) {
+	let v = replace(lc(s || ''), /[^a-z0-9]+/g, '_');
+
+	return replace(replace(v, /^_+/, ''), /_+$/, '');
+}
+
+function read_first_line(path) {
+	let lines = split(fs.readfile(path) || '', '\n');
+
+	return length(lines) ? trim(lines[0]) : '';
+}
+
+// The manual keyword is a plain substring; automatic candidates must sit on
+// a left token boundary and be followed by an image/revision token (or end)
+// so a base board like "sr1010" does not match a variant like "sr1010-max".
+function model_matches(name, keys, strict) {
+	let norm = normalize_model(name);
+
+	for (let k in keys) {
+		if (!k)
+			continue;
+
+		if (strict) {
+			if (match(norm, regexp('(^|_)' + k + '(_(squashfs|sysupgrade|factory|ubifs|initramfs|ext4|jffs2|combined|owrt|zwrt|firmware|kernel|rootfs|r[0-9]+)(_|$)|$)')))
+				return true;
+		}
+		else if (index(norm, k) >= 0)
+			return true;
+	}
+
+	return false;
+}
+
+function device_model(cfg) {
+	if (cfg.device_match) {
+		let key = normalize_model(cfg.device_match);
+
+		return { display: cfg.device_match, source: 'manual', keys: key ? [ key ] : [] };
+	}
+
+	let board = read_first_line('/tmp/sysinfo/board_name');
+	let model = read_first_line('/tmp/sysinfo/model');
+	let keys = [];
+
+	for (let cand in [ board, model ]) {
+		let key = normalize_model(cand);
+		let seen = false;
+
+		for (let existing in keys)
+			if (existing == key)
+				seen = true;
+
+		if (key && !seen)
+			push(keys, key);
+	}
+
+	return {
+		display: model || board || '',
+		source: 'auto',
+		keys: keys
 	};
 }
 
@@ -139,21 +208,25 @@ function curl(cfg, args) {
 	return err;
 }
 
-function release_image(rel, needle) {
+function image_matches(dev, needle, name) {
+	if (needle)
+		return index(name, needle) >= 0;
+
+	return model_matches(name, dev.keys, dev.source != 'manual');
+}
+
+function release_image(rel, dev, needle) {
 	for (let a in rel.assets || []) {
-		let m = match(a.name, /-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$/);
+		let name = a.name || '';
+		let m = match(name, /-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$/);
 
-		if (!m)
-			continue;
-
-		// Only images of this device, when the repository publishes several.
-		if (needle && length(split(a.name, needle)) < 2)
+		if (!m || !image_matches(dev, needle, name))
 			continue;
 
 		let sha256 = match(a.digest || '', /^sha256:([0-9a-f]{64})$/);
 
 		return {
-			name: a.name,
+			name: name,
 			url: a.browser_download_url,
 			size: a.size,
 			sha256: sha256 ? sha256[1] : null,
@@ -164,65 +237,91 @@ function release_image(rel, needle) {
 	return null;
 }
 
+function fetch_releases(cfg) {
+	let out = STATE_DIR + '/releases.json';
+	let url = cfg.api_url || sprintf('https://api.github.com/repos/%s/releases?per_page=%d',
+		cfg.repo, MAX_RELEASES);
+	let err = curl(cfg, [ '--connect-timeout', '10', '--max-time', '20',
+		'-H', 'Accept: application/vnd.github+json', '-o', out, url ]);
+	let body = err ? null : read_json(out);
+
+	fs.unlink(out);
+
+	if (err)
+		return { error: err, releases: [] };
+
+	if (type(body) == 'array')
+		return { error: null, releases: body };
+
+	if (type(body) == 'object')
+		return { error: null, releases: [ body ] };
+
+	return { error: 'GitHub sent something that is not a release', releases: [] };
+}
+
 function check() {
 	let cfg = config();
+	let dev = device_model(cfg);
+	let needle = cfg.asset_match || '';
 	let prev = read_json(CHECK_FILE) || {};
-	let out = STATE_DIR + '/release.json';
-	let err = null;
-	let rel = null;
+	let keep_prev = !prev.error && prev.model == dev.display && prev.model_source == dev.source &&
+		(prev.asset_match || '') == needle;
+	let result = {
+		time: time(),
+		error: null,
+		notice: null,
+		release: keep_prev ? prev.release : null,
+		model: dev.display,
+		model_source: dev.source,
+		asset_match: needle
+	};
 
-	if (cfg.asset_match && !cfg.api_url) {
-		// The repository publishes several devices: walk the releases from the
-		// newest one and take the first that carries an image of this device.
-		let url = sprintf('https://api.github.com/repos/%s/releases?per_page=100', cfg.repo);
+	if (!needle && !length(dev.keys)) {
+		result.error = cfg.device_match
+			? 'device_match has no usable characters; set a model keyword in /etc/config/fwupdate'
+			: 'Cannot determine the device model; set device_match in /etc/config/fwupdate';
+		write_json(CHECK_FILE, result);
 
-		err = curl(cfg, [ '--connect-timeout', '10', '--max-time', '30',
-			'-H', 'Accept: application/vnd.github+json', '-o', out, url ]);
+		return result;
+	}
 
-		let list = err ? null : read_json(out);
+	let res = fetch_releases(cfg);
 
-		fs.unlink(out);
-
-		if (!err && type(list) != 'array')
-			err = 'GitHub sent something that is not a list of releases';
-
-		if (!err) {
-			for (let r in list) {
-				if (release_image(r, cfg.asset_match)) {
-					rel = r;
-					break;
-				}
-			}
-
-			if (!rel)
-				err = sprintf('No release with an image for %s', cfg.asset_match);
-		}
+	if (res.error) {
+		result.error = res.error;
 	}
 	else {
-		let url = cfg.api_url || sprintf('https://api.github.com/repos/%s/releases/latest', cfg.repo);
+		let best = null;
 
-		err = curl(cfg, [ '--connect-timeout', '10', '--max-time', '20',
-			'-H', 'Accept: application/vnd.github+json', '-o', out, url ]);
+		for (let rel in res.releases) {
+			if (rel.draft || rel.prerelease)
+				continue;
 
-		rel = err ? null : read_json(out);
+			let img = release_image(rel, dev, needle);
 
-		fs.unlink(out);
+			if (!img || !img.parsed)
+				continue;
 
-		if (!err && type(rel) != 'object')
-			err = 'GitHub sent something that is not a release';
+			if (!best || img.parsed.count > best.image.parsed.count)
+				best = {
+					tag: rel.tag_name,
+					name: rel.name || rel.tag_name,
+					url: rel.html_url,
+					published: rel.published_at,
+					notes: rel.body,
+					image: img
+				};
+		}
+
+		if (best)
+			result.release = best;
+		else if (needle)
+			result.notice = sprintf('No firmware with an image matching "%s" found in the latest %d releases',
+				needle, length(res.releases));
+		else
+			result.notice = sprintf('No firmware for model "%s" found in the latest %d releases',
+				dev.display, length(res.releases));
 	}
-
-	let result = { time: time(), error: err, release: prev.release };
-
-	if (!err)
-		result.release = {
-			tag: rel.tag_name,
-			name: rel.name || rel.tag_name,
-			url: rel.html_url,
-			published: rel.published_at,
-			notes: rel.body,
-			image: release_image(rel, cfg.asset_match)
-		};
 
 	write_json(CHECK_FILE, result);
 
@@ -255,10 +354,17 @@ function download_state() {
 // What the overview and the update page show.
 function status() {
 	let cfg = config();
+	let dev = device_model(cfg);
 	let fw = running_firmware();
 	let chk = read_json(CHECK_FILE);
-	let img = chk?.release?.image;
 	let update = 'unknown';
+
+	// A cached release checked for another model or keyword must not be offered.
+	if (chk && (chk.model != dev.display || chk.model_source != dev.source ||
+	    (chk.asset_match || '') != (cfg.asset_match || '')))
+		chk = null;
+
+	let img = chk?.release?.image;
 
 	if (!chk?.release)
 		update = 'unchecked';
@@ -274,9 +380,14 @@ function status() {
 	return {
 		firmware: fw,
 		auto_check: cfg.auto_check,
+		device_match: cfg.device_match,
+		asset_match: cfg.asset_match,
+		model: dev.display,
+		model_source: dev.source,
 		ignore: cfg.ignore,
 		checked: chk?.time,
 		error: chk?.error,
+		notice: chk?.notice,
 		release: chk?.release,
 		update,
 		download: download_state()
@@ -305,6 +416,7 @@ function sha256(path) {
 
 function download() {
 	let cfg = config();
+	let dev = device_model(cfg);
 	let img = read_json(CHECK_FILE)?.release?.image;
 	let cur = download_state();
 
@@ -313,6 +425,9 @@ function download() {
 
 	if (!img?.url || !img?.sha256)
 		return 'The latest release has no image with a revision and a SHA-256 digest';
+
+	if (!image_matches(dev, cfg.asset_match || '', img.name))
+		return 'The release image does not match this device model';
 
 	if (cur.state == 'ready' && cur.sha256 == img.sha256)
 		return null;
@@ -388,10 +503,15 @@ function cancel() {
 
 // The image must still be the one the release names, and sysupgrade must accept it.
 function verify() {
+	let cfg = config();
+	let dev = device_model(cfg);
 	let st = download_state();
 
 	if (st.state != 'ready')
 		return 'No downloaded image';
+
+	if (st.name && !image_matches(dev, cfg.asset_match || '', st.name))
+		return 'The downloaded image does not match this device model';
 
 	if (sha256(IMAGE) != st.sha256)
 		return 'The downloaded image has changed since it was verified';
