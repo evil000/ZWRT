@@ -60,7 +60,7 @@ on:
 #   DEFAULT_PACKAGES    逗号分隔的包名（不带 CONFIG_PACKAGE_ 前缀；-包名 表示取消默认包）
 #   DEFAULT_EXTRA_FEEDS 每条一行 src-git <feed名> <url>，多条用分号分隔（feed 名只能用 \w+）
 env:
-  DEFAULT_PACKAGES: "luci-app-ttyd,luci-app-openclash,luci-app-prism,luci-app-lumen,luci-app-zmesh"
+  DEFAULT_PACKAGES: "luci-app-ttyd,luci-app-openclash,luci-app-prism,luci-app-lumen,luci-app-zmesh,luci-app-zte-audit,luci-app-samba4,luci-i18n-samba4-zh-cn,luci-app-usteer,luci-i18n-usteer-zh-cn,automount,autosamba,iperf3"
   DEFAULT_EXTRA_FEEDS: ""
 
 permissions:
