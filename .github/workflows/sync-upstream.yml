@@ -61,7 +61,7 @@ on:
 #   DEFAULT_EXTRA_FEEDS 每条一行 src-git <feed名> <url>，多条用分号分隔（feed 名只能用 \w+）
 env:
   DEFAULT_PACKAGES: "luci-app-ttyd,luci-app-openclash,luci-app-prism,luci-app-lumen,luci-app-zmesh,luci-app-zte-audit,iperf3,nikki,luci-app-nikki,luci-i18n-nikki-zh-cn"
-  DEFAULT_EXTRA_FEEDS: ""
+  DEFAULT_EXTRA_FEEDS: "src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git"
 
 permissions:
   contents: write   # 推送合并结果
