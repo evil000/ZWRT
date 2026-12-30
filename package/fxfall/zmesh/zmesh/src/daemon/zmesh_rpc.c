@@ -247,29 +247,32 @@ static size_t format_nodes_json(struct zmeshd_state *st, char *out, size_t out_s
 		zmesh_json_escape(eprof, sizeof(eprof), nd->profile_id);
 		zmesh_json_escape(efw, sizeof(efw), nd->fw_ver);
 		zmesh_json_escape(ehw, sizeof(ehw), nd->hw_ver);
+		char ebhport[32];
 		zmesh_json_escape(eip, sizeof(eip), nd->mgmt_ip);
 		zmesh_json_escape(elay, sizeof(elay), nd->eth_layout);
 		zmesh_json_escape(etxst, sizeof(etxst), nd->tx_status);
+		zmesh_json_escape(ebhport, sizeof(ebhport), nd->backhaul_port);
 
 		n = snprintf(out + pos, out_sz - pos,
 			     "%s{\"node_id\":\"%s\",\"al_mac\":\"%s\",\"name\":\"%s\","
 			     "\"vendor\":\"%s\",\"model\":\"%s\",\"serial_number\":\"%s\",\"gpon_sn\":\"%s\",\"proto_id\":\"%s\","
 			     "\"profile_id\":\"%s\",\"ip\":\"%s\",\"fw_ver\":\"%s\","
 			     "\"hw_ver\":\"%s\",\"eth_layout\":\"%s\",\"role\":\"%s\","
-			     "\"backhaul_type\":\"%s\",\"hops\":%u,\"link_rssi_dbm\":%d,"
+			     "\"backhaul_type\":\"%s\",\"backhaul_port\":\"%s\",\"hops\":%u,\"link_rssi_dbm\":%d,"
 			     "\"link_tx_mbps\":%u,\"link_rx_mbps\":%u,\"light_state\":%d,"
 			     "\"encrypted_ready\":%s,\"need_re_pair\":%s,\"tx_status\":\"%s\","
 			     "\"ssh_managed\":%s,\"online\":%s,\"rx_packets\":%u,"
 			     "\"last_seen_ms\":%llu,"
 			     "\"capabilities\":{\"led\":%s,\"locate\":%s,\"reboot\":%s,"
 			     "\"radio_cfg\":%s,\"radio_override\":%s,\"upgrade\":%s,"
-			     "\"firmware_upgrade\":%s,\"ports\":%s,\"steer\":%s,\"kick\":%s},"
+			     "\"firmware_upgrade\":%s,\"ports\":%s,\"steer\":%s,\"kick\":%s,"
+			     "\"block\":%s},"
 			     "\"ports\":[",
 			     (i > 0U) ? "," : "", mac, mac, ename,
 			     evend, emod, esn, esn, eproto,
 			     eprof, eip, efw,
 			     ehw, elay, zmesh_role_name(nd->role),
-			     backhaul_name(nd->backhaul),
+			     backhaul_name(nd->backhaul), ebhport,
 			     (unsigned)(nd->hops ? nd->hops : 1U),
 			     (int)nd->link_rssi_dbm,
 			     (unsigned)nd->link_tx_mbps, (unsigned)nd->link_rx_mbps,
@@ -290,7 +293,8 @@ static size_t format_nodes_json(struct zmeshd_state *st, char *out, size_t out_s
 			     (nd->caps_mask & ZMESH_CAP_UPGRADE) ? "true" : "false",
 			     (nd->caps_mask & ZMESH_CAP_PORTS) ? "true" : "false",
 			     (nd->caps_mask & ZMESH_CAP_STEER) ? "true" : "false",
-			     (nd->caps_mask & ZMESH_CAP_KICK) ? "true" : "false");
+			     (nd->caps_mask & ZMESH_CAP_KICK) ? "true" : "false",
+			     node_blocks_clients(st, i) ? "true" : "false");
 		if (n < 0 || (size_t)n >= out_sz - pos - 8U) {
 			pos = node_start;
 			out[pos] = '\0';
@@ -1467,12 +1471,15 @@ static void rpc_handle_node_action(struct zmeshd_state *st, const char *req,
 							err_str = "unsupported";
 							break;
 						}
-					} else if (is_ext && (kind == ZMESH_ACT_BLOCK ||
-							      kind == ZMESH_ACT_UNBLOCK) &&
-						   (st->node_ext[i].caps & ZMESH_EXT_CAP_ACL) != 0U) {
-						/* It gets the whole list with its next M2 */
-						ok = queued = true;
+#ifndef ZMESH_NO_WSC
+					} else if ((kind == ZMESH_ACT_BLOCK ||
+						    kind == ZMESH_ACT_UNBLOCK) &&
+						   (is_ext || node_block_by_1905(st, i))) {
+						err_str = node_block_client(st, i, req, kind == ZMESH_ACT_BLOCK,
+									    &queued);
+						ok = err_str[0] == '\0';
 						break;
+#endif
 					} else {
 						act_ir.band = 1U;
 						if (json_get_str(req, "band", sbuf, sizeof(sbuf)) &&
