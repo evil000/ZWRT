@@ -25,7 +25,7 @@ name: Cleanup old releases
 on:
   schedule:
     # 每周一 UTC 18:30（北京时间周一 02:30），在同步编译之前跑。
-    # - cron: "30 18 * * 0"
+    - cron: "30 18 * * 0"
   workflow_dispatch:
     inputs:
       dry_run:
