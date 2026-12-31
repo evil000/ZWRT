@@ -23,7 +23,7 @@ name: Sync upstream and rebuild
 on:
   schedule:
     # 每周一 UTC 20:00（北京时间周一 04:00）。改成别的 cron 删掉这行即可。
-    # - cron: "0 20 * * 0"
+    - cron: "0 20 * * 0"
   workflow_dispatch:
     inputs:
       build:
