@@ -12,7 +12,8 @@
 #
 # 规则：
 #   - 按 tag 前缀 <机型>- 分组，机型固定三台（加新机型时同步改 DEVICES）。
-#   - 每个机型保留最新 keep 个（默认 3），按发布时间倒序。
+#   - 每个机型保留最新 keep 个（默认 3）非保护 Release，按发布时间倒序。
+#   - PROTECTED_TAGS 里的 Release（Next 分支最终版）永不删除，也不占用 keep 名额。
 #   - draft（草稿）不参与统计、不删除。
 #   - GitHub 标记为 Latest 的 Release 永不删除（万一被人工挪到前 3 之外，只警告）。
 #   - "已删除"记录只在真正删除时写（运行摘要）；预览模式不写删除记录。
@@ -60,6 +61,11 @@ jobs:
       DRY_RAW: ${{ inputs.dry_run }}
       DEVICE_RAW: ${{ inputs.device }}
       DEVICES: "zte_g7615av5 star_sg350h zte_f7005mv3"
+      # Next 分支最终版（next 最终提交 608bad28e2）：永久保留，不占 keep 名额。
+      PROTECTED_TAGS: >-
+        zte_g7615av5-25.12-SNAPSHOT-608bad28-20270101-015013
+        zte_f7005mv3-25.12-SNAPSHOT-608bad28-20270101-015114
+        star_sg350h-25.12-SNAPSHOT-608bad28-20270101-015130
 
     steps:
       - name: List releases
@@ -109,12 +115,20 @@ jobs:
 
           LATEST="$(cat /tmp/cleanup/latest.txt 2>/dev/null || true)"
 
+          is_protected() {
+            case " ${PROTECTED_TAGS:-} " in
+              *" $1 "*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
           : > /tmp/cleanup/delete.tsv
           TOTAL=0
           BYTES=0
+          PROTECTED_COUNT=0
 
           echo "=================================================="
-          echo " Release 清理计划（keep=${KEEP}）"
+          echo " Release 清理计划（keep=${KEEP} 个 master + 固定保留 Next 最终版）"
           echo "=================================================="
 
           for dev in ${SELECTED}; do
@@ -140,12 +154,19 @@ jobs:
             fi
 
             idx=0
+            kept=0
             for row in "${rows[@]}"; do
               idx=$((idx + 1))
               IFS=$'\t' read -r rid tag published assets size <<< "${row}"
               mib="$(awk -v b="${size}" 'BEGIN{printf "%.1f", b/1048576}')"
-              if [ "${idx}" -le "${KEEP}" ]; then
-                echo "保留 ${idx}. ${tag}  发布 ${published}  ${assets} 资产 / ${mib} MiB"
+              if is_protected "${tag}"; then
+                echo "保留[受保护·Next 最终版] ${tag}  发布 ${published}  ${assets} 资产 / ${mib} MiB"
+                PROTECTED_COUNT=$((PROTECTED_COUNT + 1))
+                continue
+              fi
+              kept=$((kept + 1))
+              if [ "${kept}" -le "${KEEP}" ]; then
+                echo "保留 ${kept}. ${tag}  发布 ${published}  ${assets} 资产 / ${mib} MiB"
               elif [ "${tag}" = "${LATEST}" ]; then
                 echo "::warning::${tag} 是 GitHub 标记的 Latest，跳过不删（本次实际保留 ${KEEP} + 1 个）"
               else
@@ -162,6 +183,7 @@ jobs:
           echo ""
           echo "=================================================="
           echo " 机型数     = $(echo ${SELECTED} | wc -w | tr -d ' ')"
+          echo " 受保护保留   = ${PROTECTED_COUNT} 个（Next 最终版，不占 keep 名额）"
           echo " 待删 Release = ${TOTAL}"
           echo " 可释放空间   = $((BYTES / 1048576)) MiB"
           if [ "${MODE}" = "preview" ]; then
@@ -174,6 +196,7 @@ jobs:
           echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
           echo "count=${TOTAL}" >> "$GITHUB_OUTPUT"
           echo "keep=${KEEP}" >> "$GITHUB_OUTPUT"
+          echo "protected=${PROTECTED_COUNT}" >> "$GITHUB_OUTPUT"
 
       - name: Delete old releases
         if: steps.plan.outputs.mode == 'delete'
@@ -251,7 +274,7 @@ jobs:
             echo "## 🧹 Release 清理结果"
             echo ""
             echo "- 执行时间 (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "- 保留策略: 每个机型保留最新 ${KEEP_RAW:-3} 个"
+            echo "- 保留策略: 每个机型保留最新 ${KEEP_RAW:-3} 个 master Release + 固定保留 Next 最终版（不占名额）"
             echo ""
             echo "### 已删除"
             echo ""

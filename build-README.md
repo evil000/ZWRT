@@ -667,8 +667,8 @@ env:
 | 项 | 值 |
 |---|---|
 | 触发 | 每周一 UTC 18:30（北京时间周一 02:30），在同步编译（北京时间周一 04:00）之前；也可以手动 Run workflow |
-| 规则 | 按机型分组（tag 前缀 `<机型>-`），**每个机型保留最新 3 个 Release**，其余整个删掉（Release + 全部资产 + 对应 git tag） |
-| 输出 | 日志里按机型列出「保留 / 待删 / 可释放空间」；真正删除时在运行摘要里写「已删除 / 失败」清单 |
+| 规则 | 按机型分组（tag 前缀 `<机型>-`），**每个机型保留最新 3 个非保护 Release**，其余整个删掉（Release + 全部资产 + 对应 git tag）；`PROTECTED_TAGS` 里的 Next 最终版 Release 永久保留且不占名额 |
+| 输出 | 日志里按机型列出「保留[受保护] / 保留 / 待删 / 可释放空间」；真正删除时在运行摘要里写「已删除 / 失败」清单 |
 
 ### 16.1 手动运行
 
@@ -677,7 +677,7 @@ Actions → **Cleanup old releases** → **Run workflow**：
 | 输入 | 默认 | 说明 |
 |---|---|---|
 | `dry_run` | 不勾选 | **不勾选 = 直接清理**；勾上 = 只预览打印清单，不删、不写删除记录 |
-| `keep` | `3` | 每个机型保留几个 |
+| `keep` | `3` | 每个机型保留几个（仅计非保护 Release；Next 最终版另算） |
 | `device` | 留空 | 只清某台（`zte_g7615av5` / `star_sg350h` / `zte_f7005mv3`）；留空 = 三台都清 |
 
 定时任务没有表单输入，一律**实际清理**（`keep=3`、三台都清）。
@@ -685,6 +685,7 @@ Actions → **Cleanup old releases** → **Run workflow**：
 ### 16.2 要点
 
 - **"已删除"记录只在真正删除时写**：预览模式只打印清单，运行摘要里不会有删除记录；
+- **Next 最终版永久保留**：`cleanup-releases.yml` 顶部 `PROTECTED_TAGS` 固定列出 3 个机型 `next` 最后一批 Release（`608bad28` 批次），永不删除、也不占用 `keep` 名额（每个机型最终保留 3 个 master + 1 个 Next 最终版）；
 - **GitHub 标记为 Latest 的 Release 永不删除**：万一它被人工挪到保留窗口之外，只打 warning 跳过；
 - **draft（草稿）Release 不参与统计，也不会被删**；
 - 删除用 REST API（`DELETE /repos/{repo}/releases/{id}` + `DELETE /repos/{repo}/git/refs/tags/{tag}`），所以**对应的 git tag 一起消失**；
