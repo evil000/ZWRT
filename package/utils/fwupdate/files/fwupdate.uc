@@ -20,6 +20,21 @@
 //   fwupdate upgrade [-n]        install it (-n: do not keep the settings)
 //   fwupdate ignore [revision]   do not announce this release (none: undo)
 //   fwupdate daemon              check once a day (run by procd)
+//
+// Configuration (/etc/config/fwupdate, section "main"):
+//
+//   auto_check    check once a day (0 disables the daemon)
+//   repo          owner/name of the GitHub repository with the releases
+//   api_url       check this URL instead of the GitHub API (a single release)
+//   mirror        prefix for the download URL, e.g. "https://ghfast.top/"
+//   proxy         HTTP proxy for curl, e.g. "http://192.168.5.2:7890"
+//   ignore        revision that should not be announced any more
+//   asset_match   only accept images whose file name contains this text.
+//
+// "asset_match" is for repositories that publish several devices whose image
+// names do not follow the board/model name, e.g. "zwrt-zte_g7615av5-r...bin".
+// When set, it replaces the model matching above: only assets containing that
+// text are considered. Without it, images are matched by device model.
 
 'use strict';
 
@@ -47,6 +62,7 @@ function config() {
 		mirror: s.mirror,
 		proxy: s.proxy,
 		device_match: s.device_match ? trim(s.device_match) : '',
+		asset_match: s.asset_match ? trim(s.asset_match) : '',
 		ignore: s.ignore
 	};
 }
@@ -192,12 +208,19 @@ function curl(cfg, args) {
 	return err;
 }
 
-function release_image(rel, dev) {
+function image_matches(dev, needle, name) {
+	if (needle)
+		return index(name, needle) >= 0;
+
+	return model_matches(name, dev.keys, dev.source != 'manual');
+}
+
+function release_image(rel, dev, needle) {
 	for (let a in rel.assets || []) {
 		let name = a.name || '';
 		let m = match(name, /-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$/);
 
-		if (!m || !model_matches(name, dev.keys, dev.source != 'manual'))
+		if (!m || !image_matches(dev, needle, name))
 			continue;
 
 		let sha256 = match(a.digest || '', /^sha256:([0-9a-f]{64})$/);
@@ -239,18 +262,21 @@ function fetch_releases(cfg) {
 function check() {
 	let cfg = config();
 	let dev = device_model(cfg);
+	let needle = cfg.asset_match || '';
 	let prev = read_json(CHECK_FILE) || {};
-	let keep_prev = !prev.error && prev.model == dev.display && prev.model_source == dev.source;
+	let keep_prev = !prev.error && prev.model == dev.display && prev.model_source == dev.source &&
+		(prev.asset_match || '') == needle;
 	let result = {
 		time: time(),
 		error: null,
 		notice: null,
 		release: keep_prev ? prev.release : null,
 		model: dev.display,
-		model_source: dev.source
+		model_source: dev.source,
+		asset_match: needle
 	};
 
-	if (!length(dev.keys)) {
+	if (!needle && !length(dev.keys)) {
 		result.error = cfg.device_match
 			? 'device_match has no usable characters; set a model keyword in /etc/config/fwupdate'
 			: 'Cannot determine the device model; set device_match in /etc/config/fwupdate';
@@ -271,7 +297,7 @@ function check() {
 			if (rel.draft || rel.prerelease)
 				continue;
 
-			let img = release_image(rel, dev);
+			let img = release_image(rel, dev, needle);
 
 			if (!img || !img.parsed)
 				continue;
@@ -289,6 +315,9 @@ function check() {
 
 		if (best)
 			result.release = best;
+		else if (needle)
+			result.notice = sprintf('No firmware with an image matching "%s" found in the latest %d releases',
+				needle, length(res.releases));
 		else
 			result.notice = sprintf('No firmware for model "%s" found in the latest %d releases',
 				dev.display, length(res.releases));
@@ -331,7 +360,8 @@ function status() {
 	let update = 'unknown';
 
 	// A cached release checked for another model or keyword must not be offered.
-	if (chk && (chk.model != dev.display || chk.model_source != dev.source))
+	if (chk && (chk.model != dev.display || chk.model_source != dev.source ||
+	    (chk.asset_match || '') != (cfg.asset_match || '')))
 		chk = null;
 
 	let img = chk?.release?.image;
@@ -351,6 +381,7 @@ function status() {
 		firmware: fw,
 		auto_check: cfg.auto_check,
 		device_match: cfg.device_match,
+		asset_match: cfg.asset_match,
 		model: dev.display,
 		model_source: dev.source,
 		ignore: cfg.ignore,
@@ -395,7 +426,7 @@ function download() {
 	if (!img?.url || !img?.sha256)
 		return 'The latest release has no image with a revision and a SHA-256 digest';
 
-	if (!model_matches(img.name, dev.keys, dev.source != 'manual'))
+	if (!image_matches(dev, cfg.asset_match || '', img.name))
 		return 'The release image does not match this device model';
 
 	if (cur.state == 'ready' && cur.sha256 == img.sha256)
@@ -472,13 +503,14 @@ function cancel() {
 
 // The image must still be the one the release names, and sysupgrade must accept it.
 function verify() {
-	let dev = device_model(config());
+	let cfg = config();
+	let dev = device_model(cfg);
 	let st = download_state();
 
 	if (st.state != 'ready')
 		return 'No downloaded image';
 
-	if (st.name && !model_matches(st.name, dev.keys, dev.source != 'manual'))
+	if (st.name && !image_matches(dev, cfg.asset_match || '', st.name))
 		return 'The downloaded image does not match this device model';
 
 	if (sha256(IMAGE) != st.sha256)
